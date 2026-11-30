@@ -270,28 +270,51 @@ function createSoDoc(ctx, opts) {
   }
 
   // ---- 文档定位 ----
-  async function scanSheets(client, conditions) {
+  // 子表结构缓存: 子表多时 (So 的文档 44 张) 逐张 list_fields 是每次
+  // 定位最贵的一步, 而结构很少变。缓存原始 (子表 + 字段) 10 分钟,
+  // analyzeSheet 每次本地重算 (它依赖状况字典和 fieldMap, 不能一起缓存)。
+  // 冷扫描时 5 路并发取字段。定位失败 (找不到行/缺状况列) 时作废缓存,
+  // 下次重新扫, 保证文档那边加了子表/列能及时被看见。
+  let structureCache = null
+  const STRUCTURE_TTL_MS = 10 * 60 * 1000
+
+  async function scanSheetsRaw(client) {
     const s = state.settings
+    if (
+      structureCache &&
+      structureCache.fileId === s.fileId &&
+      Date.now() - structureCache.at < STRUCTURE_TTL_MS
+    ) {
+      return structureCache.sheets
+    }
     const tablesRes = await client.callTool('smartsheet.list_tables', { file_id: s.fileId })
     const sheets = tablesRes.sheets || []
-    const infos = []
-    for (const sh of sheets) {
-      const fieldsRes = await client.callTool('smartsheet.list_fields', {
-        file_id: s.fileId,
-        sheet_id: sh.sheet_id,
-      })
-      const info = analyzeSheet(
-        sh,
-        fieldsRes.fields || [],
-        conditions,
-        s,
-        state.fieldMap,
-        state.ignoredTitles
-      )
-      info.fields = fieldsRes.fields || []
-      infos.push(info)
+    const out = new Array(sheets.length)
+    let next = 0
+    const worker = async () => {
+      while (next < sheets.length) {
+        const i = next
+        next += 1
+        const fieldsRes = await client.callTool('smartsheet.list_fields', {
+          file_id: s.fileId,
+          sheet_id: sheets[i].sheet_id,
+        })
+        out[i] = { sh: sheets[i], fields: fieldsRes.fields || [] }
+      }
     }
-    return infos
+    await Promise.all([worker(), worker(), worker(), worker(), worker()])
+    structureCache = { fileId: s.fileId, at: Date.now(), sheets: out }
+    return out
+  }
+
+  async function scanSheets(client, conditions) {
+    const s = state.settings
+    const raw = await scanSheetsRaw(client)
+    return raw.map(({ sh, fields }) => {
+      const info = analyzeSheet(sh, fields, conditions, s, state.fieldMap, state.ignoredTitles)
+      info.fields = fields
+      return info
+    })
   }
 
   // prefetched: 可选 Map(sheetId -> records[]), 巡检时复用已拉取的行。
@@ -347,7 +370,13 @@ function createSoDoc(ctx, opts) {
   async function locateRecord(record) {
     const client = makeClient()
     const conditions = await ctx.inventory.listConditions()
-    const loc = await resolveLocation(record, client, conditions)
+    let loc
+    try {
+      loc = await resolveLocation(record, client, conditions)
+    } catch (err) {
+      if (err && (err.soKind === 'no-row' || err.soKind === 'no-column')) structureCache = null
+      throw err
+    }
     await persistLocation(record, loc)
     cacheStock(record.product_no, record.condition_id, loc.value)
     saveState()
@@ -566,6 +595,7 @@ function createSoDoc(ctx, opts) {
       const n = Math.round(Number(data.sweepMinutes))
       if (Number.isFinite(n) && n >= 5) s.sweepMinutes = n
     }
+    structureCache = null
     saveState()
     start()
     sendState()
