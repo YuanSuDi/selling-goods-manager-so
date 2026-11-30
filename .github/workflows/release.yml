@@ -62,6 +62,8 @@ jobs:
           Copy-Item $blockmap.FullName (Join-Path $publishDir "$($installerName).blockmap")
           Copy-Item $portableArchive.FullName (Join-Path $publishDir $archiveName)
           Copy-Item "dist_electron/latest.yml" (Join-Path $publishDir "latest.yml")
+          $ymlPath = Join-Path $publishDir "latest.yml"
+          (Get-Content $ymlPath -Raw) -replace [regex]::Escape($installer.Name), $installerName | Set-Content $ymlPath -NoNewline
 
           gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -ne 0) {
