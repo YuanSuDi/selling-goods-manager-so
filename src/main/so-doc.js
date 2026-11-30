@@ -163,6 +163,8 @@ function createSoDoc(ctx, opts) {
       sheetOf: {},
       ledger: [],
       pending: [],
+      zeroStock: [],
+      zeroAcked: [],
       unrecognized: [],
       stockCache: {},
       lastSweep: null,
@@ -201,6 +203,7 @@ function createSoDoc(ctx, opts) {
         tokenSet: !!s.token,
       },
       pending: state.pending,
+      zeroStock: state.zeroStock,
       ledger: state.ledger.slice(-50).reverse(),
       unrecognized: state.unrecognized,
       stockCache: state.stockCache,
@@ -393,6 +396,30 @@ function createSoDoc(ctx, opts) {
     state.stockCache[code + '|' + condId] = { stock, at: new Date().toISOString() }
   }
 
+  // ---- 库存售罄提示: 卖空了要让他知道, 去确认/补货 ----
+  // 扣减到 0 或巡检读到 0 时记一条; 他点「知道了」后, 这一轮售罄
+  // 不再重复提示; 库存回到 >0 时自动清掉 (下一轮卖空会重新提示)。
+  function noteZeroStock(code, condId, source) {
+    const key = code + '|' + condId
+    if ((state.zeroAcked || []).includes(key)) return
+    if ((state.zeroStock || []).some((z) => z.key === key)) return
+    state.zeroStock = state.zeroStock || []
+    state.zeroStock.push({ key, code, condId, at: new Date().toISOString(), source: source || 'sweep' })
+  }
+  function clearZeroStock(code, condId) {
+    const key = code + '|' + condId
+    state.zeroStock = (state.zeroStock || []).filter((z) => z.key !== key)
+    state.zeroAcked = (state.zeroAcked || []).filter((k) => k !== key)
+  }
+  function ackZeroStock(code, condId) {
+    const key = code + '|' + condId
+    state.zeroStock = (state.zeroStock || []).filter((z) => z.key !== key)
+    state.zeroAcked = state.zeroAcked || []
+    if (!state.zeroAcked.includes(key)) state.zeroAcked.push(key)
+    saveState()
+    sendState()
+  }
+
   async function locateRecord(record) {
     const client = makeClient()
     const conditions = await ctx.inventory.listConditions()
@@ -454,6 +481,7 @@ function createSoDoc(ctx, opts) {
         if (state.ledger.length > 500) state.ledger = state.ledger.slice(-500)
         removePendingBySaleKey(saleKey)
         cacheStock(code, condId, after)
+        if (after === 0) noteZeroStock(code, condId, 'sale')
         saveState(); sendState()
         return { status: 'deducted', stock: after }
       }
@@ -551,6 +579,9 @@ function createSoDoc(ctx, opts) {
             stock = r.stock
           }
         }
+        // 售罄提示: 巡检读到的最终库存为准 (含他在文档里手动改的)
+        if (stock === 0) noteZeroStock(g.code, g.condId, 'sweep')
+        else if (stock > 0) clearZeroStock(g.code, g.condId)
         if (ctx.soDelistWithStock) {
           try {
             await ctx.soDelistWithStock(g.code, g.condId, stock)
@@ -635,6 +666,7 @@ function createSoDoc(ctx, opts) {
     sweepNow,
     noteUnmatchedSale,
     addLocatePending,
+    ackZeroStock,
     saveSettings,
     sendState,
     start,
@@ -762,6 +794,122 @@ function registerSoIpc(ctx, soDoc) {
     } catch (err) {
       e.sender.send('so_result', { ok: false, action: 'pending-retry', error: String((err && err.message) || err) })
     }
+  })
+
+  // 一键改价: 一组在售记录批量改成同一价格, 每条记录一个 price 任务
+  // (任务在各自节点浏览器里执行; Yahoo 有入札时改不了, 失败原因会
+  // 写回记录的 error 显示在列表里)。
+  ipcMain.on('so_price_change', async (e, data) => {
+    const reply = (p) => e.sender.send('so_price_result', p)
+    try {
+      if (!ctx.managerServer) throw new Error('連携サーバが起動していません')
+      const price = Math.round(Number(data && data.price))
+      if (!Number.isFinite(price) || price <= 0) return reply({ ok: false, error: '价格无效' })
+      const ids = Array.isArray(data && data.recordIds) ? data.recordIds : []
+      let created = 0
+      let skipped = 0
+      for (const id of ids) {
+        const rec = await ctx.inventory.getListing(id).catch(() => null)
+        if (!rec || rec.listing_state !== 'live' || !rec.listing_url) { skipped += 1; continue }
+        const exists = Array.from(ctx.managerServer.tasks.values()).some(
+          (t) => t.type === 'price' && t.listing_id === rec._id && (t.status === 'pending' || t.status === 'running')
+        )
+        if (exists) { skipped += 1; continue }
+        ctx.managerServer.addTask({
+          platform: rec.platform,
+          type: 'price',
+          trigger: 'price',
+          node_id: rec.node_id || '',
+          listing_id: rec._id,
+          itemUrl: rec.listing_url,
+          newPrice: price,
+          product_no: rec.product_no,
+          condition_id: rec.condition_id,
+        })
+        created += 1
+      }
+      ctx.sendTaskList()
+      reply({ ok: true, created, skipped })
+    } catch (err) {
+      reply({ ok: false, error: String((err && err.message) || err) })
+    }
+  })
+
+  // 多账号上架: 选一个商品组 (编号+状况), 按平台勾选节点, 每个节点
+  // 建一条记录 + 一个 relist 任务 (复制该平台已有在售出品的内容)。
+  // 任务不走 createRelistTaskForRecord 的同编号去重 —— 多账号同商品
+  // 同平台并行正是这个功能的本意; 只防同一记录重复建任务。
+  ipcMain.on('so_multi_list', async (e, data) => {
+    const reply = (p) => e.sender.send('so_multi_list_result', p)
+    try {
+      if (!ctx.managerServer) throw new Error('連携サーバが起動していません')
+      const code = String((data && data.code) || '').trim()
+      const condId = (data && data.condition_id) || null
+      const targets = Array.isArray(data && data.targets) ? data.targets : []
+      if (!code || !condId) return reply({ ok: false, error: '参数不完整' })
+      if (!targets.length) return reply({ ok: false, error: '没有选择账号' })
+      const groupRecords = await ctx.inventory.listListings(code)
+      let created = 0
+      const skipped = []
+      for (const t of targets) {
+        const platform = t && t.platform === 'yahoo' ? 'yahoo' : 'mercari'
+        const nodeId = String((t && t.node_id) || '')
+        if (!nodeId) { skipped.push('有未选节点的条目'); continue }
+        const samePlat = groupRecords.filter((r) => r.condition_id === condId && r.platform === platform)
+        const source = samePlat.find((r) => r.listing_id && r.listing_state === 'live') || samePlat.find((r) => r.listing_url)
+        if (!source || !source.listing_url) { skipped.push(platform + ': 没有可复制的模板出品'); continue }
+        const mine = samePlat.filter((r) => (r.node_id || '') === nodeId)
+        if (mine.some((r) => r.listing_state === 'live' && r.listing_id)) { skipped.push(platform + ': 该账号已有在售'); continue }
+        let record = mine.find((r) => r.listing_state !== 'live' && r.listing_url)
+        if (!record) {
+          const saved = await ctx.inventory.createUnlistedRecord({
+            product_no: code,
+            condition_id: condId,
+            platform,
+            node_id: nodeId,
+            auto_restock: !!source.auto_restock,
+            auto_delist: !!source.auto_delist,
+          })
+          if (!saved.ok) { skipped.push(platform + ': ' + (saved.error || '记录创建失败')); continue }
+          record = saved.listing
+          groupRecords.push(record)
+          try {
+            await soDoc.locateRecord(record)
+          } catch (err) {
+            soDoc.addLocatePending(record, String((err && err.message) || err))
+          }
+        }
+        const hasTask = Array.from(ctx.managerServer.tasks.values()).some(
+          (x) => x.type === 'relist' && x.listing_id === record._id && (x.status === 'pending' || x.status === 'running')
+        )
+        if (hasTask) { skipped.push(platform + ': 该账号已有待执行的上架任务'); continue }
+        ctx.managerServer.addTask({
+          product_no: code,
+          platform,
+          type: 'relist',
+          itemUrl: record.listing_url || source.listing_url,
+          autoSubmit: true,
+          trigger: 'so-multi-list',
+          condition_id: condId,
+          listing_id: record._id,
+          node_id: nodeId,
+        })
+        created += 1
+      }
+      ctx.sendTaskList()
+      if (ctx.sendInventoryMeta) ctx.sendInventoryMeta()
+      soDoc.sendState()
+      reply({ ok: true, created, skipped })
+    } catch (err) {
+      reply({ ok: false, error: String((err && err.message) || err) })
+    }
+  })
+
+  ipcMain.on('so_zero_ack', (e, data) => {
+    const code = String((data && data.code) || '')
+    const condId = (data && data.condId) || ''
+    if (code) soDoc.ackZeroStock(code, condId)
+    e.sender.send('so_result', { ok: true, action: 'zero-ack' })
   })
 
   ipcMain.on('so_pending_dismiss', (e, data) => {

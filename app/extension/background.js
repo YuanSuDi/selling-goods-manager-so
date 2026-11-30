@@ -1504,6 +1504,7 @@ async function pollManagerTasks(why) {
     if (task.type === "verify") await executeVerifyTask(cfg, task);
     else if (task.type === "healthscan") await executeHealthScanTask(cfg, task);
     else if (task.type === "codescan") await executeCodeScanTask(cfg, task);
+    else if (task.type === "price") await executePriceTask(cfg, task);
     else if (task.type === "resume") await executeMercariResumeTask(cfg, task);
     else if (task.type === "delist" && task.platform === "yahoo")
       await executeYahooDelistTask(cfg, task);
@@ -2857,6 +2858,311 @@ async function readDescriptionTexts(tabId) {
     .catch(() => null);
   const data = results && results[0] && results[0].result;
   return Array.isArray(data) ? data : [];
+}
+
+// 改价タスク: 在售出品の価格を変更する。
+// Mercari: 編集ページの価格欄 → 「変更する」→ 商品ページの JSON-LD で検証。
+// Yahoo: 商品ページの編集導線 → 開始価格/即決価格を両方新価格に →
+// 商品ページで検証。入札がある場合はプラットフォーム側で変更不可の
+// ため、触らずに失敗として返す (fail-closed)。
+async function executePriceTask(cfg, task) {
+  const stopKeepAlive = startKeepAlive();
+  let tabId = null;
+  const postResult = async (ok, message) => {
+    try {
+      await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ok: !!ok, message: message || null }),
+      });
+    } catch (e) {
+      console.warn("[FurimaCopy] price result post failed", e);
+    }
+  };
+  try {
+    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
+      method: "POST",
+    });
+    const price = Number(task.newPrice);
+    if (!Number.isFinite(price) || price <= 0) throw new Error("改价任务没有有效的新价格");
+    await setManagerConfig({ lastStatus: "改价中: ¥" + price + " " + (task.itemUrl || "") });
+    if (task.platform === "yahoo") {
+      tabId = await runYahooPriceChange(cfg, task, price, postResult);
+      if (tabId === -1) return; // 结果已在内部回报 (入札あり等)
+    } else {
+      tabId = await runMercariPriceChange(task, price);
+      await postResult(true, "价格已改成 ¥" + price.toLocaleString("ja-JP"));
+    }
+    await setManagerConfig({ lastStatus: "改价完了: ¥" + price });
+  } catch (e) {
+    await postResult(false, String((e && e.message) || e));
+    await setManagerConfig({ lastStatus: "改价失败: " + String((e && e.message) || e) });
+  } finally {
+    if (tabId != null && tabId !== -1) {
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch (e) {}
+    }
+    stopKeepAlive();
+  }
+}
+
+async function runMercariPriceChange(task, price) {
+  const m = String(task.itemUrl || "").match(/\/item\/(m\d+)/);
+  const itemId = m && m[1];
+  if (!itemId) throw new Error("タスクの商品 ID を特定できませんでした: " + (task.itemUrl || ""));
+  const tab = await chrome.tabs.create({
+    url: "https://jp.mercari.com/sell/edit/" + encodeURIComponent(itemId),
+    active: true,
+  });
+  const tabId = tab.id;
+  try {
+    await chrome.tabs.update(tabId, { autoDiscardable: false });
+  } catch (e) {}
+  await waitForTabComplete(tabId, 45000);
+  await remoteSleep(2500);
+  const setRes = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      args: [price],
+      func: (newPrice) => {
+        const input = document.querySelector('input[name="price"]');
+        if (!input) return { found: false };
+        const setter = Object.getOwnPropertyDescriptor(
+          window.HTMLInputElement.prototype,
+          "value"
+        ).set;
+        setter.call(input, String(newPrice));
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        input.dispatchEvent(new Event("blur", { bubbles: true }));
+        return { found: true, value: input.value };
+      },
+    })
+    .then((r) => r[0] && r[0].result)
+    .catch(() => null);
+  if (!setRes || !setRes.found) throw new Error("編集ページで価格欄が見つかりませんでした");
+  if (Number(String(setRes.value).replace(/[^\d]/g, "")) !== price) {
+    throw new Error("価格欄への入力を確認できませんでした: " + setRes.value);
+  }
+  const clicked = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: () => {
+        const visible = (el) => {
+          const s = getComputedStyle(el);
+          return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+        };
+        const btns = Array.from(document.querySelectorAll("button")).filter(visible);
+        const hit = btns.find((b) => String(b.innerText || "").replace(/\s+/g, " ").trim() === "変更する");
+        if (!hit || hit.disabled) return false;
+        hit.click();
+        return true;
+      },
+    })
+    .then((r) => !!(r[0] && r[0].result))
+    .catch(() => false);
+  if (!clicked) throw new Error("「変更する」ボタンが見つかりませんでした");
+  await waitForTabComplete(tabId, 45000).catch(() => {});
+  await remoteSleep(2500);
+  // 検証: 商品ページの JSON-LD 価格が新価格と一致すること。
+  await chrome.tabs.update(tabId, { url: "https://jp.mercari.com/item/" + itemId, active: true });
+  await waitForTabComplete(tabId, 45000);
+  await remoteSleep(2000);
+  const actual = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: () => {
+        try {
+          for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+            const j = JSON.parse(s.textContent);
+            const offers = Array.isArray(j.offers) ? j.offers[0] : j.offers;
+            if (offers && offers.price != null) return Number(offers.price);
+          }
+        } catch (e) {}
+        return null;
+      },
+    })
+    .then((r) => (r[0] ? r[0].result : null))
+    .catch(() => null);
+  if (actual !== price) {
+    throw new Error("改价後の価格を確認できませんでした (商品ページ: " + actual + ")");
+  }
+  return tabId;
+}
+
+async function runYahooPriceChange(cfg, task, price, postResult) {
+  const m =
+    String(task.itemUrl || "").match(/\/jp\/auction\/([a-zA-Z]?\d+)/) ||
+    String(task.itemUrl || "").match(/^([a-zA-Z]?\d+)$/);
+  const itemId = m && m[1];
+  if (!itemId) throw new Error("タスクのオークション ID を特定できませんでした: " + (task.itemUrl || ""));
+  const tab = await chrome.tabs.create({ url: task.itemUrl, active: true });
+  const tabId = tab.id;
+  try {
+    await chrome.tabs.update(tabId, { autoDiscardable: false });
+  } catch (e) {}
+  await waitForTabComplete(tabId, 45000);
+  await remoteSleep(2000);
+  const probe = await probeYahooAuctionOwnership(tabId);
+  if (!probe.isOwner) {
+    const inList = await scanSellingListForItem(tabId, itemId);
+    if (!inList) {
+      await releaseManagerTask(cfg, task, "not-owner");
+      await setManagerConfig({ lastStatus: "改价をキューへ返却 (所有権なし): " + itemId });
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch (e) {}
+      return -1;
+    }
+    await chrome.tabs.update(tabId, { url: task.itemUrl, active: true });
+    await waitForTabComplete(tabId, 45000);
+    await remoteSleep(1500);
+  }
+  const bids = await readYahooBidCount(tabId);
+  if (bids === null) throw new Error("入札件数を確認できなかったため、改价を中止しました");
+  if (bids > 0) {
+    await postResult(false, "已有 " + bids + " 件入札, 雅虎不允许改价, 请手动处理");
+    try {
+      await chrome.tabs.remove(tabId);
+    } catch (e) {}
+    return -1;
+  }
+  // 編集導線: 商品ページの「出品を編集」系リンクを踏む。
+  const editClicked = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: () => {
+        const visible = (el) => {
+          const s = getComputedStyle(el);
+          return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+        };
+        const cands = Array.from(document.querySelectorAll("a, button")).filter(visible);
+        const hit = cands.find((el) => {
+          const t = String(el.innerText || "").replace(/\s+/g, " ").trim();
+          return /出品を編集|この出品を編集|出品の編集/.test(t);
+        });
+        if (!hit) return false;
+        hit.click();
+        return true;
+      },
+    })
+    .then((r) => !!(r[0] && r[0].result))
+    .catch(() => false);
+  if (!editClicked) throw new Error("商品ページで編集リンクが見つかりませんでした");
+  await waitForTabComplete(tabId, 45000).catch(() => {});
+  await remoteSleep(2000);
+  // 価格欄: 行ラベルに「開始価格」「即決価格」を含む行の input を探す。
+  const setRes = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      args: [price],
+      func: (newPrice) => {
+        const visible = (el) => {
+          const s = getComputedStyle(el);
+          return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+        };
+        const setVal = (input) => {
+          const setter = Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype,
+            "value"
+          ).set;
+          setter.call(input, String(newPrice));
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+          input.dispatchEvent(new Event("blur", { bubbles: true }));
+        };
+        const rows = Array.from(document.querySelectorAll("tr, li, div, section"));
+        const findByLabel = (label) => {
+          for (const row of rows) {
+            const t = String(row.innerText || "").replace(/\s+/g, " ").trim();
+            if (!t.includes(label) || t.length > 220) continue;
+            const input = Array.from(row.querySelectorAll('input[type="text"], input[type="number"], input:not([type])')).find(visible);
+            if (input) return input;
+          }
+          return null;
+        };
+        const start = findByLabel("開始価格");
+        if (!start) return { found: false };
+        if (start.disabled || start.readOnly) return { found: true, disabled: true };
+        setVal(start);
+        const buyout = findByLabel("即決価格");
+        let buyoutSet = false;
+        if (buyout && !buyout.disabled && !buyout.readOnly) {
+          setVal(buyout);
+          buyoutSet = true;
+        }
+        return {
+          found: true,
+          disabled: false,
+          startValue: start.value,
+          buyoutSet,
+        };
+      },
+    })
+    .then((r) => r[0] && r[0].result)
+    .catch(() => null);
+  if (!setRes || !setRes.found) throw new Error("編集ページで開始価格の欄が見つかりませんでした");
+  if (setRes.disabled) throw new Error("価格欄が編集できませんでした (入札ありの可能性)");
+  if (Number(String(setRes.startValue).replace(/[^\d]/g, "")) !== price) {
+    throw new Error("開始価格への入力を確認できませんでした: " + setRes.startValue);
+  }
+  // 送信: 「変更する/出品する」系 → 確認画面があればもう一度押す。
+  const clickSubmit = async () => {
+    return await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        func: () => {
+          const visible = (el) => {
+            const s = getComputedStyle(el);
+            return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+          };
+          const btns = Array.from(
+            document.querySelectorAll('button, input[type="submit"], a')
+          ).filter(visible);
+          const hit = btns.find((b) => {
+            const t = String(b.innerText || b.value || "").replace(/\s+/g, " ").trim();
+            return /^(変更する|出品する|変更を確認する|更新する)$/.test(t);
+          });
+          if (!hit || hit.disabled) return false;
+          hit.click();
+          return true;
+        },
+      })
+      .then((r) => !!(r[0] && r[0].result))
+      .catch(() => false);
+  };
+  if (!(await clickSubmit())) throw new Error("編集ページで送信ボタンが見つかりませんでした");
+  await waitForTabComplete(tabId, 45000).catch(() => {});
+  await remoteSleep(2000);
+  await clickSubmit().catch(() => false); // 確認画面がある場合のみ効く
+  await waitForTabComplete(tabId, 45000).catch(() => {});
+  await remoteSleep(1500);
+  // 検証: 商品ページの現在価格 (入札 0 件なら開始価格) が新価格と一致。
+  await chrome.tabs.update(tabId, { url: task.itemUrl, active: true });
+  await waitForTabComplete(tabId, 45000);
+  await remoteSleep(2000);
+  const actual = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: () => {
+        try {
+          for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+            const j = JSON.parse(s.textContent);
+            const offers = Array.isArray(j.offers) ? j.offers[0] : j.offers;
+            if (offers && offers.price != null) return Number(offers.price);
+          }
+        } catch (e) {}
+        return null;
+      },
+    })
+    .then((r) => (r[0] ? r[0].result : null))
+    .catch(() => null);
+  if (actual !== price) {
+    throw new Error("改价後の価格を確認できませんでした (商品ページ: " + actual + ")");
+  }
+  await postResult(true, "价格已改成 ¥" + price.toLocaleString("ja-JP"));
+  return tabId;
 }
 
 function normalizeListingTitle(s) {

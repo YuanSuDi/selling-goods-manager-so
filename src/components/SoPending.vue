@@ -4,11 +4,12 @@
   // 原则: 程序绝不猜着扣, 扣不了的都摆到这里等人看。
   import { computed } from 'vue';
   import {
-    soState, soSweepNow, soPendingRetry, soPendingDismiss,
+    soState, soSweepNow, soPendingRetry, soPendingDismiss, soAckZero,
     soConfirmColumn, soIgnoreColumn, conditionName, platformName, fmtLocal,
   } from '../store';
 
   const pending = computed(() => (soState.value && soState.value.pending) || []);
+  const zeroStock = computed(() => (soState.value && soState.value.zeroStock) || []);
   const unrecognized = computed(() => (soState.value && soState.value.unrecognized) || []);
   const ledger = computed(() => (soState.value && soState.value.ledger) || []);
   const lastSweep = computed(() => (soState.value && soState.value.lastSweep) || null);
@@ -47,6 +48,17 @@
       :message="'巡检有问题: ' + lastSweep.errors.join('; ')"
       style="margin-bottom: 10px"
     />
+
+    <a-divider orientation="left">库存售罄 ({{ zeroStock.length }})</a-divider>
+    <a-empty v-if="!zeroStock.length" description="没有售罄的商品。" />
+    <div v-for="z in zeroStock" :key="z.key" class="row">
+      <a-tag color="red">售罄</a-tag>
+      <span class="code">{{ z.code }}</span>
+      <span class="cond">{{ conditionName(z.condId) }}</span>
+      <span class="reason">文档库存已卖到 0, 请确认是否还要补货。{{ z.source === 'sale' ? '(卖出扣减时发现)' : '(巡检时发现)' }}</span>
+      <span class="time">{{ fmtTime(z.at) }}</span>
+      <a-button size="small" @click="soAckZero(z.code, z.condId)">知道了</a-button>
+    </div>
 
     <a-divider orientation="left">待处理 ({{ pending.length }})</a-divider>
     <a-empty v-if="!pending.length" description="没有待处理项。" />

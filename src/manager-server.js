@@ -118,6 +118,7 @@ function createManagerServer(options) {
       : body.type === "manual-delist" ? "manual-delist"
       : body.type === "healthscan" ? "healthscan"
       : body.type === "codescan" ? "codescan"
+      : body.type === "price" ? "price"
       : "listing";
     if ((type === "relist" || type === "verify" || type === "delist" || type === "resume") && !body.itemUrl) {
       throw new Error("itemUrl is required for relist/verify/delist/resume tasks");
@@ -140,11 +141,13 @@ function createManagerServer(options) {
       attemptedBy: [],
       claimedBy: null,
       itemUrl:
-        type === "relist" || type === "verify" || type === "delist" || type === "resume" || type === "manual-delist"
+        type === "relist" || type === "verify" || type === "delist" || type === "resume" || type === "manual-delist" || type === "price"
           ? body.itemUrl
             ? String(body.itemUrl)
             : null
           : null,
+      // 改价タスク専用: 新価格。
+      newPrice: type === "price" && body.newPrice != null ? Number(body.newPrice) : null,
       manualReason: body.manualReason ? String(body.manualReason) : null,
       title: body.title
         ? String(body.title)
@@ -154,7 +157,9 @@ function createManagerServer(options) {
             ? "绑定体检"
             : type === "codescan"
               ? "扫描编号"
-              : "",
+              : type === "price"
+                ? "改价"
+                : "",
       description: body.description || "",
       price: body.price != null ? Number(body.price) : null,
       conditionText: body.conditionText || null,

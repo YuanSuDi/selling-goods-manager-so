@@ -209,6 +209,27 @@ export const soConfirmColumn = (data) => ipc.send('so_confirm_column', data)
 export const soIgnoreColumn = (data) => ipc.send('so_ignore_column', data)
 export const soPendingRetry = (id) => ipc.send('so_pending_retry', { id })
 export const soPendingDismiss = (id) => ipc.send('so_pending_dismiss', { id })
+export const soAckZero = (code, condId) => ipc.send('so_zero_ack', { code, condId })
+export const soPriceChange = (recordIds, price) => ipc.send('so_price_change', { recordIds, price })
+ipc.on('so_price_result', (e, result) => {
+  if (result && result.ok) {
+    showSuccess('已创建 ' + (result.created || 0) + ' 个改价任务' + (result.skipped ? ', 跳过 ' + result.skipped + ' 条' : '') + '。各浏览器会依次执行。')
+  } else {
+    showError((result && result.error) || '改价任务创建失败')
+  }
+})
+export const soMultiList = (payload) => ipc.send('so_multi_list', payload)
+ipc.on('so_multi_list_result', (e, result) => {
+  if (result && result.ok) {
+    showSuccess(
+      '已创建 ' + (result.created || 0) + ' 个上架任务' +
+      (result.skipped && result.skipped.length ? '。跳过: ' + result.skipped.join('; ') : '') +
+      '。各浏览器会依次执行。'
+    )
+  } else {
+    showError((result && result.error) || '上架任务创建失败')
+  }
+})
 
 ipc.on('so_result', (e, result) => {
   if (!result) return
@@ -247,5 +268,6 @@ export const docStockOf = (code, condId) => {
 }
 export const soPendingCount = computed(
   () => ((soState.value && soState.value.pending) || []).length +
-    ((soState.value && soState.value.unrecognized) || []).length
+    ((soState.value && soState.value.unrecognized) || []).length +
+    ((soState.value && soState.value.zeroStock) || []).length
 )

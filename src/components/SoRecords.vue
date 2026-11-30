@@ -6,7 +6,7 @@
     listings, conditions, conditionName, nodes, nodeLabel, platformName, urlClick,
     docStockOf, saveListingFlags, setListingState, deleteListingById,
     relistListing, delistListingNow, relistListingNow, soState, fmtLocal,
-    soUpdateRecord, showError,
+    soUpdateRecord, showError, soPriceChange, soMultiList,
   } from '../store';
 
   const keyword = ref('');
@@ -148,12 +148,73 @@
   ];
   const stateColor = (s) => ({ live: 'green', sold: 'blue', unlisted: 'default', paused: 'orange', unknown: 'red' }[s] || 'default');
   const liveCount = (g) => g.records.filter((r) => r.listing_id && r.listing_state === 'live').length;
+
+  // ---- 一键改价: 整组在售出品改成同一价格 ----
+  const priceInputs = reactive({});
+  const changeGroupPrice = (g) => {
+    const price = Math.round(Number(priceInputs[g.key]));
+    if (!Number.isFinite(price) || price <= 0) return showError('先填新价格');
+    const ids = g.records
+      .filter((r) => r.listing_id && r.listing_state === 'live')
+      .map((r) => r._id);
+    if (!ids.length) return showError('这个商品没有在售出品');
+    soPriceChange(ids, price);
+  };
   const stockAge = (g) => {
     const cache = (soState.value && soState.value.stockCache) || {};
     const entry = cache[g.code + '|' + g.condId];
     return entry && entry.at ? fmtLocal(entry.at).slice(5) : null;
   };
   const fmtDate = (iso) => (iso ? fmtLocal(iso).slice(0, 10) : '');
+
+  // ---- 多账号上架: 复制已有出品, 发布到勾选的节点账号 ----
+  const mlOpen = ref(false);
+  const mlGroup = ref(null);
+  const mlChecked = ref({});
+  const mlPlatforms = [
+    { value: 'mercari', label: 'メルカリ (煤炉)' },
+    { value: 'yahoo', label: 'ヤフオク (雅虎)' },
+  ];
+  const mlKey = (platform, nodeId) => platform + '|' + nodeId;
+  const mlSource = (g, platform) =>
+    g.records.find((r) => r.platform === platform && r.listing_id && r.listing_state === 'live') ||
+    g.records.find((r) => r.platform === platform && r.listing_url);
+  const mlTaken = (g, platform, nodeId) =>
+    g.records.some((r) => r.platform === platform && (r.node_id || '') === nodeId && r.listing_state === 'live' && r.listing_id);
+  const openMultiList = (g) => {
+    mlGroup.value = g;
+    mlChecked.value = {};
+    mlOpen.value = true;
+  };
+  const mlTargets = computed(() =>
+    Object.keys(mlChecked.value)
+      .filter((k) => mlChecked.value[k])
+      .map((k) => {
+        const [platform, node_id] = k.split('|');
+        return { platform, node_id };
+      })
+  );
+  const mlStockWarn = computed(() => {
+    if (!mlGroup.value) return '';
+    const stock = docStockOf(mlGroup.value.code, mlGroup.value.condId);
+    if (stock == null) return '';
+    if (stock === 0) return '文档库存是 0: 先在文档里补库存再上架, 不然上架了也会被下架规则处理。';
+    const total = liveCount(mlGroup.value) + mlTargets.value.length;
+    if (total > stock) {
+      return '注意: 在售 ' + liveCount(mlGroup.value) + ' + 新上架 ' + mlTargets.value.length +
+        ' = ' + total + ' 件, 超过文档库存 ' + stock + ' 件, 超出的可能被自动下架。';
+    }
+    return '';
+  });
+  const confirmMultiList = () => {
+    if (!mlTargets.value.length) return showError('先勾选要上架的账号');
+    soMultiList({
+      code: mlGroup.value.code,
+      condition_id: mlGroup.value.condId,
+      targets: mlTargets.value,
+    });
+    mlOpen.value = false;
+  };
 </script>
 
 <template>
@@ -209,6 +270,25 @@
           <span v-if="stockAge(g)" class="age">({{ stockAge(g) }} 更新)</span>
         </span>
         <span class="live-n">在售 {{ liveCount(g) }} 条</span>
+        <a-button size="small" @click="openMultiList(g)">上架到其他账号</a-button>
+        <span class="pricebox">
+          <a-input-number
+            v-model:value="priceInputs[g.key]"
+            :min="1"
+            placeholder="新价格 ¥"
+            size="small"
+            style="width: 110px"
+          />
+          <a-popconfirm
+            :title="`把这个商品的 ${liveCount(g)} 条在售出品都改成 ¥${priceInputs[g.key]}? (Yahoo 有入札的改不了, 会报错)`"
+            ok-text="改价"
+            cancel-text="取消"
+            :disabled="!priceInputs[g.key]"
+            @confirm="changeGroupPrice(g)"
+          >
+            <a-button size="small" :disabled="!priceInputs[g.key]">一键改价</a-button>
+          </a-popconfirm>
+        </span>
       </div>
 
       <a-table
@@ -336,6 +416,44 @@
       <div class="hint">点前缀筛选时, 编号以它开头的都会显示 (如选 A 会包含 A 和 AY 开头)。</div>
     </a-modal>
 
+    <a-modal
+      v-model:open="mlOpen"
+      title="上架到其他账号"
+      ok-text="开始上架"
+      cancel-text="取消"
+      :ok-button-props="{ disabled: !mlTargets.length }"
+      @ok="confirmMultiList"
+    >
+      <div v-if="mlGroup">
+        <div class="ml-head">
+          <span class="code">{{ mlGroup.code }}</span>
+          <a-tag color="purple">{{ conditionName(mlGroup.condId) }}</a-tag>
+          <span class="hint">复制已有出品的标题/图片/说明, 发布到勾选的账号。每个账号要保持对应浏览器登录。</span>
+        </div>
+        <div v-for="p in mlPlatforms" :key="p.value" class="ml-sec">
+          <div class="ml-plat">{{ p.label }}</div>
+          <div v-if="!mlSource(mlGroup, p.value)" class="hint">
+            这个平台没有可复制的模板出品 (需要至少一条已有出品)。
+          </div>
+          <template v-else>
+            <div class="hint">模板出品: {{ mlSource(mlGroup, p.value).listing_id }}</div>
+            <div class="ml-nodes">
+              <a-checkbox
+                v-for="n in nodes"
+                :key="p.value + n._id"
+                :checked="!!mlChecked[mlKey(p.value, n._id)]"
+                :disabled="mlTaken(mlGroup, p.value, n._id)"
+                @change="(e) => (mlChecked[mlKey(p.value, n._id)] = e.target.checked)"
+              >
+                {{ nodeLabel(n._id) }}<span v-if="mlTaken(mlGroup, p.value, n._id)" class="hint"> (已有在售)</span>
+              </a-checkbox>
+            </div>
+          </template>
+        </div>
+        <a-alert v-if="mlStockWarn" type="warning" show-icon :message="mlStockWarn" />
+      </div>
+    </a-modal>
+
     <a-modal v-model:open="editOpen" title="编辑出品记录" ok-text="保存" cancel-text="取消" @ok="saveEdit">
       <div class="edit-grid">
         <label>编号</label>
@@ -442,6 +560,32 @@
 .live-n {
   color: #6b7280;
   font-size: 12px;
+}
+.pricebox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.ml-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.ml-sec {
+  margin-bottom: 14px;
+}
+.ml-plat {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.ml-nodes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 6px;
 }
 .link {
   color: #2e6be6;

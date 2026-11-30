@@ -551,6 +551,20 @@ function startManagerServer() {
   // 再試行しない（次は手動で出品し直す）。
   // v0.2.0: レコード紐付きタスクはレコードへ、それ以外は従来処理へ。
   const handleTaskResult = async (task) => {
+    if (task && task.type === 'price' && task.listing_id) {
+      persistTask(task)
+      sendTaskList()
+      if (inventory) {
+        const record = await inventory.getListing(task.listing_id).catch(() => null)
+        if (record) {
+          await inventory.updateListing(record._id, {
+            error: task.result && task.result.ok ? null : (task.result && task.result.message) || '改价失败',
+          }).catch(() => {})
+          sendInventoryMeta()
+        }
+      }
+      return
+    }
     if (task && task.type === 'codescan') {
       persistTask(task)
       sendTaskList()

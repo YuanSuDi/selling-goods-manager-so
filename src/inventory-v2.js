@@ -350,6 +350,44 @@ function createInventoryV2(dbs) {
     return { ok: true, listing: rec }
   }
 
+  // So 分支「多账号上架」用: まだ出品を持たないレコードを作る。
+  // saveListing は参照 URL 必須で ID 重複を弾くため、コピー元が別
+  // レコードにあるケースでは使えない。ここで作ったレコードは
+  // relist タスクの結果で listing_id/url が埋まる。
+  async function createUnlistedRecord(data) {
+    const platform = data && data.platform === 'yahoo' ? 'yahoo' : 'mercari'
+    const productNo = String((data && data.product_no) || '').trim()
+    if (!productNo) return { ok: false, error: '商品管理番号が指定されていません。' }
+    let conditionId = data.condition_id || null
+    if (!conditionId) {
+      const def = await ensureDefaultCondition()
+      conditionId = def._id
+    }
+    const now = new Date().toISOString()
+    const rec = await insert(listingsDb, {
+      _id: newId('lst'),
+      product_no: productNo,
+      condition_id: conditionId,
+      platform,
+      node_id: data.node_id != null ? String(data.node_id) : '',
+      listing_id: null,
+      listing_url: null,
+      auto_restock: !!(data && data.auto_restock),
+      auto_delist: !!(data && data.auto_delist),
+      quota: null,
+      sold_count: 0,
+      status: 'active',
+      error: null,
+      last_processed_sale_item_id: null,
+      listing_state: 'unlisted',
+      listed_at: null,
+      state_at: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+    return { ok: true, listing: rec }
+  }
+
   async function deleteListing(id) {
     const rec = await findOne(listingsDb, { _id: id })
     if (!rec) return { ok: false, error: 'レコードが見つかりません。' }
@@ -421,6 +459,7 @@ function createInventoryV2(dbs) {
     getListing,
     findRecordByListingId,
     saveListing,
+    createUnlistedRecord,
     deleteListing,
     updateListing,
     touchNode,
