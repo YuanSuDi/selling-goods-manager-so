@@ -20,6 +20,9 @@
   watch(unclaimed, (list) => {
     const max = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
     if (unclaimedPage.value > max) unclaimedPage.value = max;
+    const keys = new Set(list.map((i) => i.key));
+    const s = new Set([...selected.value].filter((k) => keys.has(k)));
+    if (s.size !== selected.value.size) selected.value = s;
   });
   const missing = computed(() => healthIssues.value.filter((i) => i.kind === 'missing'));
   const revived = computed(() => healthIssues.value.filter((i) => i.kind === 'revived'));
@@ -47,10 +50,9 @@
     return forms[issue.key];
   };
 
-  const bindIssue = (issue) => {
+  const tryBind = (issue) => {
     const f = formFor(issue);
-    if (!f.code || !f.code.trim()) return showError('请填写编号');
-    if (!f.condId) return showError('请选择状况');
+    if (!f.code || !f.code.trim() || !f.condId) return false;
     soBind({
       platform: issue.platform,
       node_id: issue.nodeId || '',
@@ -62,6 +64,50 @@
       auto_delist: f.autoDelist,
     });
     dismissHealthIssue(issue.key);
+    return true;
+  };
+  const bindIssue = (issue) => {
+    const f = formFor(issue);
+    if (!f.code || !f.code.trim()) return showError('请填写编号');
+    if (!f.condId) return showError('请选择状况');
+    tryBind(issue);
+  };
+
+  // 点标题打开出品页 (旧扫描数据可能没存链接, 按平台+ID 拼)
+  const openIssue = (issue) => {
+    const url = issue.listingUrl || (issue.platform === 'yahoo'
+      ? 'https://auctions.yahoo.co.jp/jp/auction/' + issue.listingId
+      : 'https://jp.mercari.com/item/' + issue.listingId);
+    urlClick(url);
+  };
+
+  // 多选 + 一键绑定: 每条用自己那行填的编号/状况; 没填编号的跳过并报数。
+  const selected = ref(new Set());
+  const toggleSelect = (key, checked) => {
+    const s = new Set(selected.value);
+    if (checked) s.add(key); else s.delete(key);
+    selected.value = s;
+  };
+  const pageAllSelected = computed(() =>
+    pagedUnclaimed.value.length > 0 && pagedUnclaimed.value.every((i) => selected.value.has(i.key))
+  );
+  const togglePageAll = (checked) => {
+    const s = new Set(selected.value);
+    for (const i of pagedUnclaimed.value) {
+      if (checked) s.add(i.key); else s.delete(i.key);
+    }
+    selected.value = s;
+  };
+  const bindSelected = () => {
+    const targets = unclaimed.value.filter((i) => selected.value.has(i.key));
+    if (!targets.length) return showError('先勾选要绑定的出品');
+    let ok = 0;
+    let skipped = 0;
+    for (const issue of targets) {
+      if (tryBind(issue)) ok += 1; else skipped += 1;
+    }
+    selected.value = new Set();
+    if (skipped) showError('已提交绑定 ' + ok + ' 条; ' + skipped + ' 条没填编号, 跳过了');
   };
 
   // 手动绑定 (粘贴链接)
@@ -103,12 +149,23 @@
     </div>
 
     <a-divider orientation="left">未绑定的在售出品 ({{ unclaimed.length }})</a-divider>
+    <div v-if="unclaimed.length" class="bulkbar">
+      <a-checkbox :checked="pageAllSelected" @change="(e) => togglePageAll(e.target.checked)">全选本页</a-checkbox>
+      <a-button type="primary" size="small" :disabled="!selected.size" @click="bindSelected">
+        一键绑定选中 ({{ selected.size }})
+      </a-button>
+      <span class="hint">每条用它自己那行填的编号/状况绑定; 没填编号的会跳过。</span>
+    </div>
     <a-empty v-if="!unclaimed.length" description="没有未绑定的出品。先点上面的扫描。" />
     <div v-for="issue in pagedUnclaimed" :key="issue.key" class="issue">
       <div class="issue-main">
+        <a-checkbox
+          :checked="selected.has(issue.key)"
+          @change="(e) => toggleSelect(issue.key, e.target.checked)"
+        />
         <a-tag :color="issue.platform === 'yahoo' ? 'gold' : 'cyan'">{{ platformName(issue.platform) }}</a-tag>
         <span class="node">{{ nodeLabel(issue.nodeId) }}</span>
-        <a class="link" @click="urlClick(issue.listingUrl)">{{ issue.title || issue.listingId }}</a>
+        <a class="link" @click="openIssue(issue)">{{ issue.title || issue.listingId }}</a>
       </div>
       <div class="issue-form">
         <a-input
@@ -174,6 +231,12 @@
   align-items: center;
   gap: 12px;
   padding: 10px 0;
+}
+.bulkbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0 8px;
 }
 .hint {
   color: #8a919c;

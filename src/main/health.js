@@ -154,7 +154,11 @@ function computeHealthIssues(input) {
       product_no: suggestion ? suggestion.product_no : null,
       condition_id: suggestion ? suggestion.condition_id : null,
       listingId: lid,
-      listingUrl: null,
+      listingUrl:
+        it.url ||
+        (platform === 'yahoo'
+          ? 'https://auctions.yahoo.co.jp/jp/auction/' + lid
+          : 'https://jp.mercari.com/item/' + lid),
       title,
       suggestion,
     })
