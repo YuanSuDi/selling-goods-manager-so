@@ -6,7 +6,7 @@
   import {
     healthIssues, healthReport, startHealthScan, dismissHealthIssue,
     conditions, defaultCondition, nodes, nodeLabel, platformName, urlClick,
-    soBind, showError, fmtLocal,
+    soBind, showError, fmtLocal, codeResults, startCodeScan,
   } from '../store';
 
   const unclaimed = computed(() => healthIssues.value.filter((i) => i.kind === 'unclaimed'));
@@ -74,11 +74,41 @@
   };
 
   // 点标题打开出品页 (旧扫描数据可能没存链接, 按平台+ID 拼)
-  const openIssue = (issue) => {
-    const url = issue.listingUrl || (issue.platform === 'yahoo'
-      ? 'https://auctions.yahoo.co.jp/jp/auction/' + issue.listingId
-      : 'https://jp.mercari.com/item/' + issue.listingId);
-    urlClick(url);
+  const issueUrl = (issue) => issue.listingUrl || (issue.platform === 'yahoo'
+    ? 'https://auctions.yahoo.co.jp/jp/auction/' + issue.listingId
+    : 'https://jp.mercari.com/item/' + issue.listingId);
+  const openIssue = (issue) => urlClick(issueUrl(issue));
+
+  // 扫描编号: 勾选的出品让浏览器逐个打开商品页, 从说明末尾的
+  // 「商品番号:XXX」提取编号。一次最多 50 条。
+  const scanSelected = () => {
+    const targets = unclaimed.value.filter((i) => selected.value.has(i.key));
+    if (!targets.length) return showError('先勾选要扫描编号的出品');
+    if (targets.length > 50) showError('一次最多 50 条, 先扫选中的前 50 条');
+    startCodeScan(targets.slice(0, 50).map((i) => ({
+      platform: i.platform,
+      nodeId: i.nodeId || '',
+      listingId: i.listingId,
+      listingUrl: issueUrl(i),
+    })));
+  };
+  // 扫描结果回来后回填: 只填还空着的、或仍是标题自动猜测值的输入框,
+  // 手填过的不覆盖。
+  watch(codeResults, (cr) => {
+    if (!cr) return;
+    for (const issue of unclaimed.value) {
+      const r = cr[issue.listingId];
+      if (!r || !r.code) continue;
+      const f = formFor(issue);
+      const isAuto = !f.code || f.code === guessCode(issue.title) || f.code === (issue.product_no || '');
+      if (isAuto) f.code = r.code;
+    }
+  }, { deep: true });
+  const scanNote = (issue) => {
+    const r = codeResults.value[issue.listingId];
+    if (!r || r.code) return '';
+    if ((r.candidates || []).length > 1) return '说明里有多个编号: ' + r.candidates.join(' / ') + ', 请手填';
+    return '说明里没找到「商品番号」';
   };
 
   // 多选 + 一键绑定: 每条用自己那行填的编号/状况; 没填编号的跳过并报数。
@@ -154,7 +184,8 @@
       <a-button type="primary" size="small" :disabled="!selected.size" @click="bindSelected">
         一键绑定选中 ({{ selected.size }})
       </a-button>
-      <span class="hint">每条用它自己那行填的编号/状况绑定; 没填编号的会跳过。</span>
+      <a-button size="small" :disabled="!selected.size" @click="scanSelected">扫描编号</a-button>
+      <span class="hint">每条用它自己那行填的编号/状况绑定; 没填编号的会跳过。扫描编号从商品说明末尾的「商品番号:」提取, 一次最多 50 条。</span>
     </div>
     <a-empty v-if="!unclaimed.length" description="没有未绑定的出品。先点上面的扫描。" />
     <div v-for="issue in pagedUnclaimed" :key="issue.key" class="issue">
@@ -180,6 +211,7 @@
         <span class="sw">自动下架 <a-switch v-model:checked="formFor(issue).autoDelist" size="small" /></span>
         <a-button type="primary" size="small" @click="bindIssue(issue)">绑定</a-button>
         <a-button size="small" type="text" @click="dismissHealthIssue(issue.key)">忽略</a-button>
+        <span v-if="scanNote(issue)" class="scannote">{{ scanNote(issue) }}</span>
       </div>
     </div>
     <a-pagination
@@ -237,6 +269,10 @@
   align-items: center;
   gap: 12px;
   padding: 4px 0 8px;
+}
+.scannote {
+  color: #d4380d;
+  font-size: 12px;
 }
 .hint {
   color: #8a919c;

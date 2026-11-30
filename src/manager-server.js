@@ -88,6 +88,22 @@ function createManagerServer(options) {
     return { complete: !!scan.complete, items };
   }
 
+  // 扫描编号タスク結果の整形。各商品の説明テキスト (複数ソース) を
+  // 件数・長さに上限を付けて保持する。番号の抽出はメイン側で行う。
+  function sanitizeCodeScan(codeScan) {
+    if (!codeScan || !Array.isArray(codeScan.results)) return null;
+    const results = [];
+    for (const r of codeScan.results.slice(0, 60)) {
+      const listingId = r && r.listingId != null ? String(r.listingId).slice(0, 64) : "";
+      if (!listingId) continue;
+      const texts = Array.isArray(r.texts)
+        ? r.texts.slice(0, 4).map((t) => String(t || "").slice(0, 9000))
+        : [];
+      results.push({ listingId, texts });
+    }
+    return { results };
+  }
+
   // タスクを 1 件作る（HTTP の POST と、Electron メインプロセス内からの
   // 直接作成の両方から使う）。タスクに載った画像パスは配信許可リストに入る。
   function addTask(body) {
@@ -101,6 +117,7 @@ function createManagerServer(options) {
       : body.type === "resume" ? "resume"
       : body.type === "manual-delist" ? "manual-delist"
       : body.type === "healthscan" ? "healthscan"
+      : body.type === "codescan" ? "codescan"
       : "listing";
     if ((type === "relist" || type === "verify" || type === "delist" || type === "resume") && !body.itemUrl) {
       throw new Error("itemUrl is required for relist/verify/delist/resume tasks");
@@ -135,13 +152,26 @@ function createManagerServer(options) {
           ? String(body.itemUrl)
           : type === "healthscan"
             ? "绑定体检"
-            : "",
+            : type === "codescan"
+              ? "扫描编号"
+              : "",
       description: body.description || "",
       price: body.price != null ? Number(body.price) : null,
       conditionText: body.conditionText || null,
       categoryText: body.categoryText || null,
       shippingText: body.shippingText || null,
       images: Array.isArray(body.images) ? body.images.map(String) : [],
+      // 扫描编号タスク専用: 開く商品ページの一覧 (最大 50 件)。
+      items:
+        type === "codescan" && Array.isArray(body.items)
+          ? body.items
+              .slice(0, 50)
+              .map((i) => ({
+                listingId: String((i && i.listingId) || ""),
+                url: String((i && i.url) || ""),
+              }))
+              .filter((i) => i.listingId && i.url)
+          : [],
       autoSubmit: !!body.autoSubmit,
       status: "pending",
       result: null,
@@ -401,6 +431,8 @@ function createManagerServer(options) {
           paused: !!body.paused,
           // 绑定体检タスク専用: 在售リストの列挙結果 { complete, items }。
           scan: sanitizeScan(body.scan),
+          // 扫描编号タスク専用: 商品ページの説明テキスト集。
+          codeScan: sanitizeCodeScan(body.codeScan),
           at: new Date().toISOString(),
           executedBy: reqNodeId,
         };

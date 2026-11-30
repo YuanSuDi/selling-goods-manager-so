@@ -32,7 +32,7 @@ const { createDatastores } = require('./main/datastores')
 const { createRelistTasks } = require('./main/relist-tasks')
 const { createDelist } = require('./main/delist')
 const { registerInventoryIpc } = require('./main/ipc-inventory')
-const { registerHealthIpc, applyHealthScanResult } = require('./main/ipc-health')
+const { registerHealthIpc, applyHealthScanResult, applyCodeScanResult } = require('./main/ipc-health')
 const { createSoDoc, registerSoIpc } = require('./main/so-doc')
 const { createSoDelist } = require('./main/so-delist')
 const { registerTaskIpc } = require('./main/ipc-tasks')
@@ -551,6 +551,16 @@ function startManagerServer() {
   // 再試行しない（次は手動で出品し直す）。
   // v0.2.0: レコード紐付きタスクはレコードへ、それ以外は従来処理へ。
   const handleTaskResult = async (task) => {
+    if (task && task.type === 'codescan') {
+      persistTask(task)
+      sendTaskList()
+      try {
+        await applyCodeScanResult(ctx, task)
+      } catch (e) {
+        console.warn('[manager] code scan apply skipped:', e && e.message)
+      }
+      return
+    }
     if (task && task.type === 'healthscan') {
       persistTask(task)
       sendTaskList()

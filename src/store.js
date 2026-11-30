@@ -173,6 +173,14 @@ export const dismissHealthIssue = (key) => ipc.send('health_dismiss', key)
 ipc.on('health_result', (e, result) =>
   handleMetaResult(result, '已开始扫描。各浏览器会依次读取在售列表 (约 1 分钟)。')
 )
+// ---- 扫描编号 (商品説明の「商品番号:」を拾う) ----
+export const codeResults = computed(
+  () => (healthReport.value && healthReport.value.codeResults) || {}
+)
+export const startCodeScan = (items) => ipc.send('so_codescan_start', items)
+ipc.on('codescan_result', (e, result) =>
+  handleMetaResult(result, '已开始扫描编号。浏览器会逐个打开商品页读说明, 结果自动回填 (50 件约几分钟)。')
+)
 
 // ---- So 分支: 腾讯文档 (so-doc) ----
 export const soState = ref(null)

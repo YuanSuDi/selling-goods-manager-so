@@ -23,7 +23,28 @@
 // のため、載っていないことを異常とはみなさない。
 
 function emptyReport() {
-  return { version: 1, updatedAt: null, scopes: {}, dismissed: [] }
+  return { version: 1, updatedAt: null, scopes: {}, dismissed: [], codeResults: {} }
+}
+
+// 商品説明の末尾に書かれた「商品番号:XXX」から番号を取り出す。
+// 番号は漢字や空白を含みうる (例: 'ZA3 鞋垫') ので、その行の残り全部を
+// 番号とする (空白の連続は 1 個に潰す)。マーカーが複数あれば末尾に
+// あるものが本物 (ユーザーの書式: 説明の最後に置く) ので最後を採用し、
+// 候補は全部返す。
+function extractProductCode(text) {
+  const s = String(text || '')
+  const re = /商品番号\s*[:：]\s*([^\n\r]*)/g
+  const found = []
+  let m
+  while ((m = re.exec(s))) {
+    const v = m[1]
+      .replace(/[\s　]+/g, ' ')
+      .trim()
+      .replace(/[。．、,，;；]+$/, '')
+      .trim()
+    if (v && !found.includes(v)) found.push(v)
+  }
+  return { code: found.length ? found[found.length - 1] : null, candidates: found }
 }
 
 function scopeKey(platform, nodeId) {
@@ -196,7 +217,12 @@ function flattenReport(report) {
     if (d) return d
     return String(a.product_no || '').localeCompare(String(b.product_no || ''))
   })
-  return { updatedAt: (report && report.updatedAt) || null, scopes, issues }
+  return {
+    updatedAt: (report && report.updatedAt) || null,
+    scopes,
+    issues,
+    codeResults: (report && report.codeResults) || {},
+  }
 }
 
-module.exports = { emptyReport, scopeKey, codeCandidatesFromTitle, computeHealthIssues, flattenReport }
+module.exports = { emptyReport, scopeKey, codeCandidatesFromTitle, computeHealthIssues, flattenReport, extractProductCode }

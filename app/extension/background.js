@@ -1503,6 +1503,7 @@ async function pollManagerTasks(why) {
   try {
     if (task.type === "verify") await executeVerifyTask(cfg, task);
     else if (task.type === "healthscan") await executeHealthScanTask(cfg, task);
+    else if (task.type === "codescan") await executeCodeScanTask(cfg, task);
     else if (task.type === "resume") await executeMercariResumeTask(cfg, task);
     else if (task.type === "delist" && task.platform === "yahoo")
       await executeYahooDelistTask(cfg, task);
@@ -2737,6 +2738,125 @@ async function executeHealthScanTask(cfg, task) {
     }
     stopKeepAlive();
   }
+}
+
+// 扫描编号タスク: 未绑定の出品ページを 1 つのタブで順に開き、商品説明の
+// テキストを集めて管理プログラムへ返す。「商品番号:XXX」の抽出は
+// 管理プログラム側で行う (ルールを直すのに拡張の再配布が要らない)。
+async function executeCodeScanTask(cfg, task) {
+  const stopKeepAlive = startKeepAlive();
+  let tabId = null;
+  const postResult = async (ok, message, codeScan) => {
+    try {
+      await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ok: !!ok,
+          message: message || null,
+          codeScan: codeScan || null,
+        }),
+      });
+    } catch (e) {
+      console.warn("[FurimaCopy] code scan result post failed", e);
+    }
+  };
+  try {
+    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
+      method: "POST",
+    });
+    const items = Array.isArray(task.items) ? task.items.slice(0, 50) : [];
+    await setManagerConfig({ lastStatus: "扫描编号中: " + items.length + " 件" });
+    const tab = await chrome.tabs.create({ url: "about:blank", active: false });
+    tabId = tab.id;
+    try {
+      await chrome.tabs.update(tabId, { autoDiscardable: false });
+    } catch (e) {
+      /* noop */
+    }
+    const results = [];
+    for (const item of items) {
+      const one = { listingId: item.listingId, texts: [] };
+      try {
+        await chrome.tabs.update(tabId, { url: item.url });
+        await waitForTabComplete(tabId, 30000);
+        await remoteSleep(task.platform === "mercari" ? 1800 : 1200);
+        let texts = await readDescriptionTexts(tabId);
+        if (!texts.length) {
+          await remoteSleep(1500);
+          texts = await readDescriptionTexts(tabId);
+        }
+        one.texts = texts;
+      } catch (e) {
+        one.error = String((e && e.message) || e);
+      }
+      results.push(one);
+      await remoteSleep(400);
+    }
+    const got = results.filter((r) => (r.texts || []).length > 0).length;
+    await postResult(
+      true,
+      "已读 " + results.length + " 件 (取到说明 " + got + " 件)",
+      { results }
+    );
+    await setManagerConfig({ lastStatus: "扫描编号完了: " + results.length + " 件" });
+  } catch (e) {
+    await postResult(false, String((e && e.message) || e));
+    await setManagerConfig({
+      lastStatus: "扫描编号失败: " + String((e && e.message) || e),
+    });
+  } finally {
+    if (tabId != null) {
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch (e) {}
+    }
+    stopKeepAlive();
+  }
+}
+
+// 商品ページの説明テキスト候補を集める。Mercari は data-testid、
+// Yahoo は状態 JSON の descriptionHtml が全文 (表示ブロックは要約で
+// 切れることがある)、保険に表示ブロックと JSON-LD も拾う。
+async function readDescriptionTexts(tabId) {
+  const results = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: () => {
+        const texts = [];
+        const push = (t) => {
+          if (t && String(t).trim().length > 0) texts.push(String(t).slice(0, 9000));
+        };
+        const mDesc = document.querySelector('[data-testid="description"]');
+        if (mDesc) push(mDesc.innerText || mDesc.textContent);
+        try {
+          const m = document.documentElement.innerHTML.match(
+            /"descriptionHtml"\s*:\s*"((?:[^"\\]|\\.)*)"/
+          );
+          if (m) {
+            const div = document.createElement("div");
+            div.innerHTML = JSON.parse('"' + m[1] + '"');
+            push(div.innerText || div.textContent);
+          }
+        } catch (e) {}
+        const yDesc = document.querySelector(
+          '#description, [class*="ProductExplanation"]'
+        );
+        if (yDesc) push(yDesc.innerText || yDesc.textContent);
+        try {
+          for (const s of document.querySelectorAll(
+            'script[type="application/ld+json"]'
+          )) {
+            const j = JSON.parse(s.textContent);
+            if (j && typeof j.description === "string") push(j.description);
+          }
+        } catch (e) {}
+        return texts;
+      },
+    })
+    .catch(() => null);
+  const data = results && results[0] && results[0].result;
+  return Array.isArray(data) ? data : [];
 }
 
 function normalizeListingTitle(s) {

@@ -3,7 +3,7 @@
 const { ipcMain } = require('electron')
 const fs = require('fs')
 const path = require('path')
-const { emptyReport, scopeKey, computeHealthIssues, flattenReport } = require('./health')
+const { emptyReport, scopeKey, computeHealthIssues, flattenReport, extractProductCode } = require('./health')
 
 // 绑定体检の IPC と結果反映。
 // 流れ: レンダラーが health_scan_start → 登録済み全ノード×両プラット
@@ -68,6 +68,24 @@ async function applyHealthScanResult(ctx, task) {
   sendHealthReport(ctx)
 }
 
+// 扫描编号の結果反映: 拡張が商品ページから集めた説明テキストを受け、
+// 「商品番号:XXX」を抽出して health-report.json の codeResults に保存する
+// (listingId → { code, candidates, at })。レンダラーはそれを見て
+// 未绑定フォームの番号欄へ自動入力する。
+async function applyCodeScanResult(ctx, task) {
+  const results = task && task.result && task.result.codeScan && task.result.codeScan.results
+  if (!Array.isArray(results)) return
+  const report = loadReport(ctx)
+  if (!report.codeResults) report.codeResults = {}
+  for (const r of results) {
+    const { code, candidates } = extractProductCode((r.texts || []).join('\n'))
+    report.codeResults[r.listingId] = { code, candidates, at: new Date().toISOString() }
+  }
+  report.updatedAt = new Date().toISOString()
+  saveReport(ctx, report)
+  sendHealthReport(ctx)
+}
+
 function registerHealthIpc(ctx) {
   ipcMain.on('health_get', () => {
     sendHealthReport(ctx)
@@ -107,6 +125,45 @@ function registerHealthIpc(ctx) {
     }
   })
 
+  // 扫描编号: レンダラーが選んだ未绑定出品 (最大 50 件/タスク) を
+  // ノード×プラットフォームに分けて codescan タスクにする。
+  ipcMain.on('so_codescan_start', (e, items) => {
+    try {
+      if (!ctx.managerServer) throw new Error('連携サーバが起動していません')
+      const list = Array.isArray(items) ? items : []
+      const groups = new Map()
+      for (const it of list) {
+        if (!it || !it.listingId || !it.listingUrl) continue
+        const key = String(it.nodeId || '') + '|' + String(it.platform || '')
+        if (!groups.has(key)) groups.set(key, { nodeId: String(it.nodeId || ''), platform: String(it.platform || ''), items: [] })
+        groups.get(key).items.push({ listingId: String(it.listingId), url: String(it.listingUrl) })
+      }
+      let created = 0
+      for (const g of groups.values()) {
+        if (!g.platform || !g.items.length) continue
+        const exists = Array.from(ctx.managerServer.tasks.values()).some(
+          (t) => t.type === 'codescan' && t.node_id === g.nodeId &&
+            t.platform === g.platform && (t.status === 'pending' || t.status === 'running')
+        )
+        if (exists) continue
+        for (let i = 0; i < g.items.length; i += 50) {
+          ctx.managerServer.addTask({
+            platform: g.platform,
+            type: 'codescan',
+            trigger: 'codescan',
+            node_id: g.nodeId,
+            items: g.items.slice(i, i + 50),
+          })
+          created += 1
+        }
+      }
+      ctx.sendTaskList()
+      e.sender.send('codescan_result', { ok: true, created })
+    } catch (err) {
+      e.sender.send('codescan_result', { ok: false, error: String((err && err.message) || err) })
+    }
+  })
+
   ipcMain.on('health_dismiss', (e, key) => {
     if (!key) return
     const report = loadReport(ctx)
@@ -116,4 +173,4 @@ function registerHealthIpc(ctx) {
   })
 }
 
-module.exports = { registerHealthIpc, applyHealthScanResult, sendHealthReport }
+module.exports = { registerHealthIpc, applyHealthScanResult, applyCodeScanResult, sendHealthReport }
