@@ -2,7 +2,7 @@
   // 待绑定: 扫描各浏览器节点的在售列表, 把还没绑定的出品
   // 绑上「编号 + 状况」。绑定时程序会去腾讯文档里定位这一行,
   // 定位不到会进「待处理」, 记录本身先建好。
-  import { computed, reactive, ref } from 'vue';
+  import { computed, reactive, ref, watch } from 'vue';
   import {
     healthIssues, healthReport, startHealthScan, dismissHealthIssue,
     conditions, defaultCondition, nodes, nodeLabel, platformName, urlClick,
@@ -10,6 +10,17 @@
   } from '../store';
 
   const unclaimed = computed(() => healthIssues.value.filter((i) => i.kind === 'unclaimed'));
+  // 未绑定列表分页 (一次扫描能有几十条, 全摊开太长)。每条的填写状态
+  // 按 issue.key 存在 forms 里, 翻页不会丢。
+  const PAGE_SIZE = 10;
+  const unclaimedPage = ref(1);
+  const pagedUnclaimed = computed(() =>
+    unclaimed.value.slice((unclaimedPage.value - 1) * PAGE_SIZE, unclaimedPage.value * PAGE_SIZE)
+  );
+  watch(unclaimed, (list) => {
+    const max = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+    if (unclaimedPage.value > max) unclaimedPage.value = max;
+  });
   const missing = computed(() => healthIssues.value.filter((i) => i.kind === 'missing'));
   const revived = computed(() => healthIssues.value.filter((i) => i.kind === 'revived'));
   const updatedAt = computed(() =>
@@ -93,7 +104,7 @@
 
     <a-divider orientation="left">未绑定的在售出品 ({{ unclaimed.length }})</a-divider>
     <a-empty v-if="!unclaimed.length" description="没有未绑定的出品。先点上面的扫描。" />
-    <div v-for="issue in unclaimed" :key="issue.key" class="issue">
+    <div v-for="issue in pagedUnclaimed" :key="issue.key" class="issue">
       <div class="issue-main">
         <a-tag :color="issue.platform === 'yahoo' ? 'gold' : 'cyan'">{{ platformName(issue.platform) }}</a-tag>
         <span class="node">{{ nodeLabel(issue.nodeId) }}</span>
@@ -114,6 +125,14 @@
         <a-button size="small" type="text" @click="dismissHealthIssue(issue.key)">忽略</a-button>
       </div>
     </div>
+    <a-pagination
+      v-if="unclaimed.length > PAGE_SIZE"
+      v-model:current="unclaimedPage"
+      :total="unclaimed.length"
+      :page-size="PAGE_SIZE"
+      size="small"
+      style="margin: 12px 0"
+    />
 
     <a-divider orientation="left">手动绑定</a-divider>
     <div class="issue-form">
