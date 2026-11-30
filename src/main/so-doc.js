@@ -323,6 +323,32 @@ function createSoDoc(ctx, opts) {
     const condId = record.condition_id
     const infos = (await scanSheets(client, conditions)).filter((i) => i.isInventory)
     if (!infos.length) throw soError('no-sheet', '文档里没有可用的库存子表 (缺编号字段或状况列)')
+    // 快捷路径: 绑定时已经把子表+行记在记录上了。扣减时先直达那一行,
+    // 只复核行还在、编号没变、并读当前值 (文档是账本, 值以文档为准)。
+    // 复核不过 (行被挪/删/改号) 才走下面的全表搜索。巡检带 prefetched
+    // 时不用快捷路径, 它本来就要全量对账。
+    if (!prefetched && record.doc_sheet_id && record.doc_record_id) {
+      const stored = infos.find((i) => i.sheetId === record.doc_sheet_id)
+      const field = stored && stored.condFields.get(condId)
+      if (stored && field) {
+        const rows = await fetchAllRecords(client, state.settings.fileId, stored.sheetId)
+        const row = (rows || []).find((r) => r.record_id === record.doc_record_id)
+        if (row) {
+          const values = {}
+          for (const fv of row.field_values || []) values[fv.field] = fv
+          if (fieldText(values[state.settings.idField]).trim() === code) {
+            state.sheetOf[code] = { sheetId: stored.sheetId, sheetTitle: stored.sheetTitle }
+            return {
+              sheetId: stored.sheetId,
+              sheetTitle: stored.sheetTitle,
+              recordId: row.record_id,
+              field,
+              value: cellNumber(values, field.field_title),
+            }
+          }
+        }
+      }
+    }
     let candidates = infos
     if (record.doc_sheet_id) {
       const stored = infos.find((i) => i.sheetId === record.doc_sheet_id)
