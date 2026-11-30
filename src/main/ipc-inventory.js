@@ -1,6 +1,7 @@
 'use strict'
 
 const { ipcMain } = require('electron')
+const { parseListingId, listingUrl } = require('../inventory-v2')
 
 // v0.2.0 の在庫まわり IPC（状態・出品レコード・ノード）。
 // 共有状態とヘルパーは ctx 経由で参照する（実体は background.js）。
@@ -58,6 +59,59 @@ function registerInventoryIpc(ctx) {
         $set.quota = data.quota === '' || data.quota == null ? null : Math.max(0, Number(data.quota))
       }
       const rec = await ctx.inventory.updateListing((data || {}).id, $set)
+      e.sender.send('listing_result', { ok: !!rec })
+      if (rec) ctx.sendInventoryMeta()
+    } catch (err) {
+      e.sender.send('listing_result', { ok: false, error: String((err && err.message) || err) })
+    }
+  })
+
+  // So 分支: 出品レコードの手動編集 (番号・状況・平台・リンク・節点・
+  // 状態・已售・スイッチ)。売出後に実績とズレた場合の訂正用。
+  // 番号か状況が変わったら文档の定位キャッシュを捨てて再定位させる。
+  ipcMain.on('so_record_update', async (e, data) => {
+    try {
+      if (!ctx.inventory) throw new Error('データ層が初期化されていません')
+      const id = (data || {}).id
+      const cur = id ? await ctx.inventory.getListing(id) : null
+      if (!cur) throw new Error('记录不存在')
+      const $set = {}
+      if (data.product_no !== undefined) {
+        const v = String(data.product_no || '').trim()
+        if (!v) throw new Error('编号不能为空')
+        $set.product_no = v
+      }
+      if (data.condition_id !== undefined) {
+        if (!data.condition_id) throw new Error('请选择状况')
+        $set.condition_id = data.condition_id
+      }
+      if (data.platform !== undefined) $set.platform = data.platform === 'yahoo' ? 'yahoo' : 'mercari'
+      if (data.listing_ref !== undefined) {
+        const plat = $set.platform || cur.platform
+        const lid = parseListingId(plat, data.listing_ref)
+        if (!lid) throw new Error('出品链接 / ID 无效')
+        $set.listing_id = lid
+        $set.listing_url = listingUrl(plat, lid)
+      }
+      if (data.node_id !== undefined) $set.node_id = String(data.node_id || '')
+      if (
+        data.listing_state !== undefined &&
+        ['live', 'sold', 'unlisted', 'paused', 'unknown'].includes(data.listing_state)
+      ) {
+        $set.listing_state = data.listing_state
+        if (data.listing_state !== cur.listing_state) $set.state_at = new Date().toISOString()
+      }
+      if (data.sold_count !== undefined) $set.sold_count = Math.max(0, Number(data.sold_count) || 0)
+      if (data.auto_restock !== undefined) $set.auto_restock = !!data.auto_restock
+      if (data.auto_delist !== undefined) $set.auto_delist = !!data.auto_delist
+      if (
+        ($set.product_no && $set.product_no !== cur.product_no) ||
+        ($set.condition_id && $set.condition_id !== cur.condition_id)
+      ) {
+        $set.doc_sheet_id = ''
+        $set.doc_record_id = ''
+      }
+      const rec = await ctx.inventory.updateListing(id, $set)
       e.sender.send('listing_result', { ok: !!rec })
       if (rec) ctx.sendInventoryMeta()
     } catch (err) {

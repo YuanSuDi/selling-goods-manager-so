@@ -1,14 +1,72 @@
 <script setup>
   // 出品记录: 按 编号+状况 分组。库存只显示文档值 (巡检/扣减时缓存),
   // 本地不存库存, 这里也没有任何改库存的入口。
-  import { computed, ref } from 'vue';
+  import { computed, reactive, ref, watch } from 'vue';
   import {
     listings, conditions, conditionName, nodes, nodeLabel, platformName, urlClick,
     docStockOf, saveListingFlags, setListingState, deleteListingById,
     relistListing, delistListingNow, relistListingNow, soState, fmtLocal,
+    soUpdateRecord, showError,
   } from '../store';
 
   const keyword = ref('');
+
+  // ---- 筛选: 编号前缀 (种类, 可编辑) / 出品状态 / 自动补货 / 自动下架 ----
+  const PREFIX_KEY = 'selling-goods-manager-so:no-prefixes';
+  const DEFAULT_PREFIXES = ['A', 'B', 'O', 'M', 'OT', 'C', 'D', 'E', 'F', 'G'];
+  const extractPrefix = (code) => {
+    const m = String(code || '').toUpperCase().match(/^[A-Z]+/);
+    return m ? m[0] : '';
+  };
+  const loadPrefixes = () => {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(PREFIX_KEY) || 'null');
+      if (Array.isArray(saved)) {
+        return [...new Set(saved.map((p) => String(p).trim().toUpperCase()).filter((p) => /^[A-Z]+$/.test(p)))].sort();
+      }
+    } catch (e) { /* ignore */ }
+    const found = new Set(DEFAULT_PREFIXES);
+    for (const r of listings.value) {
+      const p = extractPrefix(r.product_no);
+      if (p) found.add(p);
+    }
+    return [...found].sort();
+  };
+  const prefixes = ref(loadPrefixes());
+  watch(prefixes, () => {
+    try { window.localStorage.setItem(PREFIX_KEY, JSON.stringify(prefixes.value)); } catch (e) { /* ignore */ }
+  }, { deep: true });
+  const selectedPrefix = ref(undefined);
+  const prefixModal = ref(false);
+  const newPrefix = ref('');
+  const prefixError = ref('');
+  const addPrefix = () => {
+    const p = newPrefix.value.trim().toUpperCase();
+    if (!/^[A-Z]+$/.test(p)) { prefixError.value = '前缀只能是英文字母 (如 TB)'; return; }
+    if (prefixes.value.includes(p)) { prefixError.value = '这个前缀已经有了'; return; }
+    prefixes.value = [...prefixes.value, p].sort();
+    newPrefix.value = '';
+    prefixError.value = '';
+  };
+  const removePrefix = (p) => {
+    prefixes.value = prefixes.value.filter((x) => x !== p);
+    if (selectedPrefix.value === p) selectedPrefix.value = undefined;
+  };
+
+  const stateFilter = ref(undefined);
+  const restockFilter = ref('all');
+  const delistFilter = ref('all');
+  const hasFilters = computed(() => !!(
+    selectedPrefix.value || stateFilter.value ||
+    restockFilter.value !== 'all' || delistFilter.value !== 'all'
+  ));
+  const clearFilters = () => {
+    selectedPrefix.value = undefined;
+    stateFilter.value = undefined;
+    restockFilter.value = 'all';
+    delistFilter.value = 'all';
+    keyword.value = '';
+  };
 
   const groups = computed(() => {
     const map = new Map();
@@ -28,6 +86,58 @@
     list.sort((a, b) => a.code.localeCompare(b.code));
     return list;
   });
+
+  const displayGroups = computed(() => groups.value
+    .filter((g) => !selectedPrefix.value || g.code.toUpperCase().startsWith(selectedPrefix.value))
+    .map((g) => ({
+      ...g,
+      records: g.records.filter((r) =>
+        (!stateFilter.value || r.listing_state === stateFilter.value) &&
+        (restockFilter.value === 'all' || !!r.auto_restock === (restockFilter.value === 'on')) &&
+        (delistFilter.value === 'all' || !!r.auto_delist === (delistFilter.value === 'on'))),
+    }))
+    .filter((g) => g.records.length));
+
+  // ---- 编辑记录: 绑定后也能改 (卖出实际情况有出入时订正) ----
+  const editOpen = ref(false);
+  const editForm = reactive({
+    id: '', product_no: '', condition_id: undefined, platform: 'mercari',
+    listing_ref: '', node_id: '', listing_state: 'live',
+    sold_count: 0, auto_restock: false, auto_delist: false,
+  });
+  const openEdit = (r) => {
+    Object.assign(editForm, {
+      id: r._id,
+      product_no: r.product_no || '',
+      condition_id: r.condition_id,
+      platform: r.platform || 'mercari',
+      listing_ref: r.listing_url || r.listing_id || '',
+      node_id: r.node_id || '',
+      listing_state: r.listing_state || 'live',
+      sold_count: r.sold_count || 0,
+      auto_restock: !!r.auto_restock,
+      auto_delist: !!r.auto_delist,
+    });
+    editOpen.value = true;
+  };
+  const saveEdit = () => {
+    if (!editForm.product_no.trim()) return showError('请填写编号');
+    if (!editForm.condition_id) return showError('请选择状况');
+    if (!editForm.listing_ref.trim()) return showError('请填写出品链接或 ID');
+    soUpdateRecord({
+      id: editForm.id,
+      product_no: editForm.product_no.trim(),
+      condition_id: editForm.condition_id,
+      platform: editForm.platform,
+      listing_ref: editForm.listing_ref.trim(),
+      node_id: editForm.node_id || '',
+      listing_state: editForm.listing_state,
+      sold_count: editForm.sold_count,
+      auto_restock: editForm.auto_restock,
+      auto_delist: editForm.auto_delist,
+    });
+    editOpen.value = false;
+  };
 
   const stateOptions = [
     { value: 'live', label: '出品中' },
@@ -53,9 +163,42 @@
       <span class="hint">库存来自腾讯文档 (巡检或卖出扣减时更新), 本程序不保存库存。</span>
     </div>
 
-    <a-empty v-if="!groups.length" description="还没有出品记录。先到「待绑定」扫描并绑定在售出品。" />
+    <div class="filterbar">
+      <span class="fb-label">前缀:</span>
+      <a-button
+        size="small"
+        :type="!selectedPrefix ? 'primary' : 'default'"
+        @click="selectedPrefix = undefined"
+      >全部</a-button>
+      <a-button
+        v-for="p in prefixes"
+        :key="p"
+        size="small"
+        :type="selectedPrefix === p ? 'primary' : 'default'"
+        @click="selectedPrefix = selectedPrefix === p ? undefined : p"
+      >{{ p }}</a-button>
+      <a-button size="small" type="text" @click="prefixModal = true">管理前缀</a-button>
+      <span class="fb-sep" />
+      <a-select v-model:value="stateFilter" placeholder="出品状态" allow-clear style="width: 120px" size="small">
+        <a-select-option v-for="o in stateOptions" :key="o.value" :value="o.value">{{ o.label }}</a-select-option>
+      </a-select>
+      <a-select v-model:value="restockFilter" style="width: 128px" size="small">
+        <a-select-option value="all">自动补货: 全部</a-select-option>
+        <a-select-option value="on">自动补货: 开</a-select-option>
+        <a-select-option value="off">自动补货: 关</a-select-option>
+      </a-select>
+      <a-select v-model:value="delistFilter" style="width: 128px" size="small">
+        <a-select-option value="all">自动下架: 全部</a-select-option>
+        <a-select-option value="on">自动下架: 开</a-select-option>
+        <a-select-option value="off">自动下架: 关</a-select-option>
+      </a-select>
+      <a-button v-if="hasFilters || keyword" size="small" type="text" @click="clearFilters">清除筛选</a-button>
+    </div>
 
-    <div v-for="g in groups" :key="g.key" class="group">
+    <a-empty v-if="!listings.length" description="还没有出品记录。先到「待绑定」扫描并绑定在售出品。" />
+    <a-empty v-else-if="!displayGroups.length" description="没有符合筛选的记录。" />
+
+    <div v-for="g in displayGroups" :key="g.key" class="group">
       <div class="group-head">
         <span class="code">{{ g.code }}</span>
         <a-tag color="purple">{{ conditionName(g.condId) }}</a-tag>
@@ -137,6 +280,7 @@
         <a-table-column title="操作">
           <template #default="{ record }">
             <a-space size="small">
+              <a-button size="small" @click="openEdit(record)">编辑</a-button>
               <a-button
                 v-if="record.listing_state === 'live'"
                 size="small"
@@ -173,6 +317,57 @@
       <a-tag v-for="c in conditions" :key="c._id">{{ c.name }}</a-tag>
       <span class="hint">新状况在文档里加列后, 到「待处理」确认即可加入。</span>
     </div>
+
+    <a-modal v-model:open="prefixModal" title="管理编号前缀" :footer="null">
+      <div class="prefix-tags">
+        <a-tag v-for="p in prefixes" :key="p" closable @close.prevent="removePrefix(p)">{{ p }}</a-tag>
+        <span v-if="!prefixes.length" class="hint">还没有前缀。</span>
+      </div>
+      <div class="prefix-add">
+        <a-input
+          v-model:value="newPrefix"
+          placeholder="新前缀 (英文字母, 如 TB)"
+          style="width: 220px"
+          @press-enter="addPrefix"
+        />
+        <a-button type="primary" @click="addPrefix">添加</a-button>
+      </div>
+      <div v-if="prefixError" class="err">{{ prefixError }}</div>
+      <div class="hint">点前缀筛选时, 编号以它开头的都会显示 (如选 A 会包含 A 和 AY 开头)。</div>
+    </a-modal>
+
+    <a-modal v-model:open="editOpen" title="编辑出品记录" ok-text="保存" cancel-text="取消" @ok="saveEdit">
+      <div class="edit-grid">
+        <label>编号</label>
+        <a-input v-model:value="editForm.product_no" placeholder="与文档一致, 如 TB1" />
+        <label>状况</label>
+        <a-select v-model:value="editForm.condition_id" placeholder="状况" style="width: 100%">
+          <a-select-option v-for="c in conditions" :key="c._id" :value="c._id">{{ c.name }}</a-select-option>
+        </a-select>
+        <label>平台</label>
+        <a-select v-model:value="editForm.platform" style="width: 100%">
+          <a-select-option value="mercari">メルカリ</a-select-option>
+          <a-select-option value="yahoo">ヤフオク</a-select-option>
+        </a-select>
+        <label>出品链接 / ID</label>
+        <a-input v-model:value="editForm.listing_ref" placeholder="粘贴链接或填写 ID" />
+        <label>节点</label>
+        <a-select v-model:value="editForm.node_id" placeholder="未分配" allow-clear style="width: 100%">
+          <a-select-option v-for="n in nodes" :key="n._id" :value="n._id">{{ nodeLabel(n._id) }}</a-select-option>
+        </a-select>
+        <label>状态</label>
+        <a-select v-model:value="editForm.listing_state" style="width: 100%">
+          <a-select-option v-for="o in stateOptions" :key="o.value" :value="o.value">{{ o.label }}</a-select-option>
+        </a-select>
+        <label>已售</label>
+        <a-input-number v-model:value="editForm.sold_count" :min="0" style="width: 100%" />
+        <label>自动补货</label>
+        <a-switch v-model:checked="editForm.auto_restock" />
+        <label>自动下架</label>
+        <a-switch v-model:checked="editForm.auto_delist" />
+      </div>
+      <div class="hint">改了编号或状况后, 程序会重新去文档里定位这一行。已售是这条记录累计卖出的件数。</div>
+    </a-modal>
   </div>
 </template>
 
@@ -182,6 +377,43 @@
   align-items: center;
   gap: 12px;
   padding: 10px 0;
+}
+.filterbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 0 0 10px;
+}
+.fb-label {
+  font-size: 12px;
+  color: #6b7280;
+}
+.fb-sep {
+  width: 10px;
+}
+.prefix-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.prefix-add {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.edit-grid {
+  display: grid;
+  grid-template-columns: 92px 1fr;
+  align-items: center;
+  gap: 10px 12px;
+  margin-bottom: 10px;
+}
+.edit-grid label {
+  font-size: 12px;
+  color: #6b7280;
+  text-align: right;
 }
 .hint {
   color: #8a919c;
