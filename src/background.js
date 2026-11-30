@@ -1614,8 +1614,9 @@ app.whenReady().then(async () => {
 
   startManagerServer()
   await createWindow()
-  // So 分支: 自動更新は無効 (主线のリポジトリを見に行くと主线版に
-  //化けてしまうため、setupAutoUpdater は呼ばない)。
+  // So 分支: 自動更新は So 専用リポジトリ (selling-goods-manager-so) を
+  // 見る (package.json の publish で指定)。主线とは混ざらない。
+  setupAutoUpdater()
 }).catch((error) => {
   console.error('[startup] failed', error)
   const detail = error && error.message ? error.message : String(error)

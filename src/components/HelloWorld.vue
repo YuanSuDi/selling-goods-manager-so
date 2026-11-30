@@ -8,6 +8,7 @@
     alertDisFlg, alertMsg, alertDisFlgHandleClose,
     successFlg, successMsg, activeTaskCount, openTaskModal, showManagerInfo,
     soPendingCount, healthIssueCount, soState, soSweepNow, fmtLocal,
+    updaterState, checkForUpdates, quitAndInstallUpdate,
   } from '../store';
   import SoRecords from './SoRecords.vue';
   import SoBind from './SoBind.vue';
@@ -25,6 +26,19 @@
     if (!last || !last.at) return '立即和文档对一次账（库存/在售/扣减）';
     return '上次同步: ' + fmtLocal(last.at, true);
   });
+  const updaterText = computed(() => {
+    const s = updaterState.value;
+    if (!s) return '';
+    switch (s.status) {
+      case 'checking': return '检查更新中…';
+      case 'downloading': return `发现新版本 ${s.availableVersion}，下载中${s.percent != null ? ` ${s.percent}%` : '…'}`;
+      case 'downloaded': return `新版本 ${s.availableVersion} 已下载`;
+      case 'latest': return `已是最新版本 ${s.currentVersion}`;
+      case 'error': return '检查更新失败';
+      case 'dev': return '开发模式不检查更新';
+      default: return s.currentVersion ? `当前版本 ${s.currentVersion}` : '';
+    }
+  });
 </script>
 
 <template>
@@ -38,6 +52,22 @@
         </div>
       </div>
       <div class="header-actions">
+        <span v-if="updaterText" class="updater-text">{{ updaterText }}</span>
+        <a-button
+          v-if="updaterState && updaterState.status === 'downloaded'"
+          type="primary"
+          @click="quitAndInstallUpdate"
+        >
+          重启安装新版本
+        </a-button>
+        <a-button
+          v-else
+          :loading="!!(updaterState && updaterState.status === 'checking')"
+          @click="checkForUpdates"
+        >
+          <template #icon><SyncOutlined /></template>
+          检查更新
+        </a-button>
         <a-tooltip :title="sweepTip">
           <a-button type="primary" :loading="sweeping" @click="soSweepNow">
             <template #icon><SyncOutlined /></template>
@@ -176,5 +206,10 @@
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.updater-text {
+  color: #6b7280;
+  font-size: 12px;
+  white-space: nowrap;
 }
 </style>
