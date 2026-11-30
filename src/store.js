@@ -1,0 +1,230 @@
+// So 分支の共有ストア。
+// 主线版との違い: 商品 (product) の状態は一切持たない。正本は
+// - 出品レコード・状態 (状况) ・ノード: メインプロセス → inventory_meta
+// - 文档 (腾讯文档) の库存・待处理・巡检: メインプロセス (so-doc) → so_state
+// - 在售対照 (绑定体检): health_report
+// の 3 チャンネルだけ。
+import { ref, computed } from 'vue'
+
+const ipc = window.ipcRenderer
+
+// ---- 提示消息 ----
+export const alertDisFlg = ref(false)
+export const alertMsg = ref('')
+export const successFlg = ref(false)
+export const successMsg = ref('')
+export const alertDisFlgHandleClose = () => {
+  alertDisFlg.value = false
+}
+export const showError = (msg) => {
+  alertMsg.value = msg || '操作失败'
+  alertDisFlg.value = true
+}
+export const showSuccess = (msg) => {
+  successMsg.value = msg || ''
+  successFlg.value = true
+}
+
+const handleMetaResult = (result, okText) => {
+  if (result && result.ok) {
+    if (okText) showSuccess(okText)
+  } else {
+    showError((result && result.error) || '操作失败')
+  }
+}
+
+// ---- 共通アクション ----
+// ISO (UTC) → ローカル時刻表示。文字列をそのまま切ると UTC が出てしまう。
+export const fmtLocal = (iso, seconds) => {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (isNaN(d.getTime())) return String(iso)
+  const p = (n) => String(n).padStart(2, '0')
+  const base = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+    ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+  return seconds ? base + ':' + p(d.getSeconds()) : base
+}
+
+export const urlClick = (url) => {
+  if (url) ipc.send('url', url)
+}
+
+// ---- 連携情報モーダル ----
+export const mgrInfoFlag = ref(false)
+export const mgrInfo = ref({})
+export const showManagerInfo = () => {
+  ipc.send('get_manager_info')
+}
+export const saveExtDeployPaths = (paths) => {
+  ipc.send('set_ext_deploy_paths', paths)
+}
+ipc.on('manager_info', (e, info) => {
+  mgrInfo.value = info || {}
+  mgrInfoFlag.value = true
+})
+
+// ---- 出品タスク ----
+export const taskModalFlag = ref(false)
+export const taskList = ref([])
+export const activeTaskCount = computed(
+  () => taskList.value.filter((t) => t.status === 'pending' || t.status === 'running').length
+)
+export const requestTaskList = () => ipc.send('list_tasks')
+export const openTaskModal = () => {
+  taskModalFlag.value = true
+  requestTaskList()
+}
+ipc.on('tasks_list', (e, list) => {
+  taskList.value = Array.isArray(list) ? list : []
+})
+ipc.send('list_tasks')
+
+ipc.on('list_task_created', (e, payload) => {
+  if (payload && payload.ok) {
+    showSuccess(payload.auto ? '已自动创建出品任务' : '已创建出品任务')
+    requestTaskList()
+  }
+})
+
+// 卖出通知: 库存は文档の扣完値 (doc_stock)。pending のときは待处理行き。
+ipc.on('sale_reported', (e, sale) => {
+  if (!sale) return
+  const pName = sale.platform === 'yahoo' ? 'ヤフオク' : 'Mercari'
+  if (sale.deduct_status === 'pending' || sale.deduct_status === 'no-doc') {
+    showError(`${pName} 卖出已记录 (${sale.product_no}), 但文档扣减失败, 已进「待处理」。`)
+  } else if (sale.deduct_status === 'zero') {
+    showError(`${pName} 卖出已记录 (${sale.product_no}), 但文档库存已是 0, 已进「待处理」。`)
+  } else {
+    showSuccess(`${pName} 卖出已记录 (${sale.product_no}), 文档库存剩 ${sale.doc_stock}`)
+  }
+})
+
+// ---- 状態 (状况) ・出品レコード・ノード ----
+export const conditions = ref([])
+export const listings = ref([])
+export const nodes = ref([])
+ipc.on('inventory_meta', (e, meta) => {
+  if (!meta) return
+  conditions.value = Array.isArray(meta.conditions) ? meta.conditions : []
+  listings.value = Array.isArray(meta.listings) ? meta.listings : []
+  nodes.value = Array.isArray(meta.nodes) ? meta.nodes : []
+})
+ipc.send('get_inventory_meta')
+export const refreshMeta = () => ipc.send('get_inventory_meta')
+
+export const defaultCondition = computed(
+  () => conditions.value.find((c) => c.isDefault) || conditions.value[0] || null
+)
+export const conditionName = (id) => {
+  const c = conditions.value.find((x) => x._id === id)
+  return c ? c.name : '未知状况'
+}
+export const nodeLabel = (nodeId) => {
+  if (!nodeId) return '未分配'
+  const n = nodes.value.find((x) => x._id === nodeId)
+  if (!n) return '未知节点'
+  return n.name || ('无名 (' + String(nodeId).slice(0, 6) + ')')
+}
+export const platformName = (p) => (p === 'yahoo' ? 'ヤフオク' : 'メルカリ')
+export const recordsForCondition = (productNo, conditionId) =>
+  listings.value.filter((r) => r.product_no === productNo && r.condition_id === conditionId)
+
+export const saveCondition = (data) => ipc.send('condition_save', data)
+export const deleteConditionById = (id) => ipc.send('condition_delete', { id })
+export const saveListing = (data) => ipc.send('listing_save', data)
+export const saveListingFlags = (data) => ipc.send('listing_flags', data)
+export const deleteListingById = (id) => ipc.send('listing_delete', { id })
+export const relistListing = (id) => ipc.send('listing_relist', { id })
+export const delistListingNow = (id) => ipc.send('listing_delist_now', { id })
+export const relistListingNow = (id) => ipc.send('listing_relist_now', { id })
+export const claimListing = (id) => ipc.send('listing_claim', { id })
+export const fixListingNode = (id, nodeId) => ipc.send('listing_fix_node', { id, node_id: nodeId })
+export const setListingState = (id, state) => ipc.send('listing_set_state', { id, state })
+export const renameNode = (nodeId, name) => ipc.send('node_rename', { nodeId, name })
+export const deleteNodeById = (nodeId) => ipc.send('node_delete', { nodeId })
+
+ipc.on('condition_result', (e, result) => handleMetaResult(result, '状况已更新。'))
+ipc.on('listing_result', (e, result) =>
+  handleMetaResult(
+    result,
+    result && result.claimed
+      ? '已创建所有权确认任务, 对应浏览器下次轮询时确认。'
+      : null
+  )
+)
+ipc.on('node_result', (e, result) => handleMetaResult(result, '节点已更新。'))
+ipc.on('node_mismatch', (e, info) => {
+  if (!info) return
+  showError(`卖出报告的浏览器与记录分配的节点不一致 (${info.product_no} / ${platformName(info.platform)})。请在出品记录里确认节点分配。`)
+})
+
+// ---- 绑定体检 (在售対照) ----
+export const healthReport = ref(null)
+export const healthIssues = computed(
+  () => (healthReport.value && healthReport.value.issues) || []
+)
+export const healthIssueCount = computed(() => healthIssues.value.length)
+ipc.on('health_report', (e, report) => {
+  healthReport.value = report || null
+})
+ipc.send('health_get')
+export const startHealthScan = () => ipc.send('health_scan_start')
+export const dismissHealthIssue = (key) => ipc.send('health_dismiss', key)
+ipc.on('health_result', (e, result) =>
+  handleMetaResult(result, '已开始扫描。各浏览器会依次读取在售列表 (约 1 分钟)。')
+)
+
+// ---- So 分支: 腾讯文档 (so-doc) ----
+export const soState = ref(null)
+ipc.on('so_state', (e, state) => {
+  soState.value = state || null
+})
+ipc.send('so_get_state')
+export const soLoadState = () => ipc.send('so_get_state')
+export const soSaveSettings = (data) => ipc.send('so_save_settings', data)
+export const soSweepNow = () => ipc.send('so_sweep_now')
+export const soBind = (data) => ipc.send('so_bind', data)
+export const soConfirmColumn = (data) => ipc.send('so_confirm_column', data)
+export const soIgnoreColumn = (data) => ipc.send('so_ignore_column', data)
+export const soPendingRetry = (id) => ipc.send('so_pending_retry', { id })
+export const soPendingDismiss = (id) => ipc.send('so_pending_dismiss', { id })
+
+ipc.on('so_result', (e, result) => {
+  if (!result) return
+  if (result.ok) {
+    const texts = {
+      settings: '设置已保存。',
+      sweep: '巡检完成。',
+      'confirm-column': '已把该列加为状况。',
+      'ignore-column': '已忽略该列。',
+      'pending-retry': '已补扣成功。',
+      'pending-dismiss': '已忽略这条待处理。',
+    }
+    if (texts[result.action]) showSuccess(texts[result.action])
+  } else {
+    showError(result.error || '操作失败')
+  }
+})
+ipc.on('so_bind_result', (e, result) => {
+  if (!result) return
+  if (result.ok) {
+    if (result.located) {
+      showSuccess(`绑定成功, 已在文档定位到这一行 (当前库存 ${result.stock})。`)
+    } else {
+      showSuccess('记录已创建, 但没能在文档里定位到这一行, 已进「待处理」。')
+    }
+  } else {
+    showError(result.error || '绑定失败')
+  }
+})
+
+// 文档库存缓存 (so_state.stockCache): key = 编号|状况ID
+export const docStockOf = (code, condId) => {
+  const cache = (soState.value && soState.value.stockCache) || {}
+  const entry = cache[code + '|' + condId]
+  return entry ? entry.stock : null
+}
+export const soPendingCount = computed(
+  () => ((soState.value && soState.value.pending) || []).length +
+    ((soState.value && soState.value.unrecognized) || []).length
+)

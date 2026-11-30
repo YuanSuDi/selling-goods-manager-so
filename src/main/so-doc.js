@@ -1,0 +1,721 @@
+'use strict'
+
+// So 分支的核心: 腾讯文档是唯一的商品与库存账本。
+// 本模块负责:
+// - 文档定位: 出品记录的「编号」→ 子表 (sheet_id) + 行 (record_id);
+//   记录的「状况」→ 文档列, 按 field_id 认列 (改名跟随, 只加不改)。
+// - 卖出扣减: 唯一入口 adjustForSale —— 读文档当前值 → 写回 −1,
+//   幂等 (已扣账按 saleKey 去重), 失败/0 库存一律进待处理队列, 绝不猜扣。
+// - 定时巡检: 文档库存 vs 在售数对账 (下架交给 ctx.soDelistWithStock,
+//   补上架用 ctx.createRelistTaskForRecord), 顺带重试失败的扣减、
+//   刷新列映射、挂起未识别的新数字列。
+// 状态存 userDataDir/so-doc.json; Token 只存这个文件, 不下发渲染进程。
+
+const fs = require('fs')
+const path = require('path')
+const { ipcMain } = require('electron')
+const { TdocClient } = require('./tdoc-client')
+const { parseListingId } = require('../inventory-v2')
+
+// ---- 与 tdoc-sync 同形的小工具 (那边已验证) ----
+
+function fieldText(fv) {
+  if (!fv) return ''
+  if (fv.text_value && Array.isArray(fv.text_value.items)) {
+    return fv.text_value.items.map((i) => i.text || '').join('')
+  }
+  if (fv.url_value && Array.isArray(fv.url_value.items)) {
+    return fv.url_value.items.map((i) => i.text || '').join('')
+  }
+  return ''
+}
+
+// update_records 的 field_values 必须是 [{field: 标题, ...值}] 数组,
+// 用标题作键的对象会被 API 静默忽略 (主线版踩过)。
+function fvEntry(field, value) {
+  return Object.assign({ field }, value)
+}
+
+async function fetchAllRecords(client, fileId, sheetId) {
+  const all = []
+  let offset = 0
+  let total = null
+  for (let page = 0; page < 50; page++) {
+    const res = await client.callTool('smartsheet.list_records', {
+      file_id: fileId,
+      sheet_id: sheetId,
+      limit: 100,
+      offset,
+    })
+    const recs = res.records || []
+    if (typeof res.total === 'number') total = res.total
+    all.push(...recs)
+    if (!res.has_more || !recs.length) break
+    offset += recs.length
+  }
+  // 分页偶尔丢行 (有实绩) → 总数对不上就整表重读一次, 取较全的一份。
+  if (total != null && all.length < total) {
+    const again = []
+    offset = 0
+    for (let page = 0; page < 50; page++) {
+      const res = await client.callTool('smartsheet.list_records', {
+        file_id: fileId,
+        sheet_id: sheetId,
+        limit: 100,
+        offset,
+      })
+      const recs = res.records || []
+      again.push(...recs)
+      if (!res.has_more || !recs.length) break
+      offset += recs.length
+    }
+    if (again.length > all.length) return again
+  }
+  return all
+}
+
+function soError(kind, message) {
+  const e = new Error(message)
+  e.soKind = kind
+  return e
+}
+
+// ---- 纯逻辑: 子表分析 (可单测) ----
+// 给一张子表的字段清单, 判断它是不是库存表, 并算出:
+// - condFields: Map 状况ID -> field (先按 field_id 跟随已映射列, 再按标题匹配未映射状况)
+// - unrecognized: 没认领的数字列 (新状况列的候选; 价格列也会进来, 必须人工确认)
+// fieldMap / ignoredTitles 会被就地更新 (标题跟随改名、标题匹配的新映射)。
+function analyzeSheet(sheet, fields, conditions, settings, fieldMap, ignoredTitles) {
+  const sheetId = sheet.sheet_id
+  const sheetTitle = sheet.title
+  const byTitle = new Map((fields || []).map((f) => [f.field_title, f]))
+  const byId = new Map((fields || []).map((f) => [f.field_id, f]))
+  const idF = byTitle.get(settings.idField)
+  if (!idF) return { isInventory: false, sheetId, sheetTitle, reason: '没有编号字段' }
+  const condFields = new Map()
+  const mapped = fieldMap[sheetId] || {}
+  for (const [condId, m] of Object.entries(mapped)) {
+    const f = byId.get(m.fieldId)
+    if (f) {
+      condFields.set(condId, f)
+      if (f.field_title !== m.title) m.title = f.field_title
+    }
+  }
+  for (const c of conditions || []) {
+    if (condFields.has(c._id)) continue
+    const f = byTitle.get(c.name)
+    if (f && f.field_type === 'number') {
+      condFields.set(c._id, f)
+      if (!fieldMap[sheetId]) fieldMap[sheetId] = {}
+      fieldMap[sheetId][c._id] = { fieldId: f.field_id, title: f.field_title }
+    }
+  }
+  const ignored = new Set(ignoredTitles[sheetId] || [])
+  const knownIds = new Set([...condFields.values()].map((f) => f.field_id))
+  const unrecognized = []
+  for (const f of fields || []) {
+    if (f.field_type !== 'number') continue
+    if (knownIds.has(f.field_id)) continue
+    if (f.field_title === settings.idField || f.field_title === settings.nameField) continue
+    if (ignored.has(f.field_title)) continue
+    unrecognized.push({ sheetId, sheetTitle, fieldId: f.field_id, title: f.field_title })
+  }
+  if (!condFields.size) {
+    return { isInventory: false, sheetId, sheetTitle, reason: '没有状况列', unrecognized }
+  }
+  return { isInventory: true, sheetId, sheetTitle, idField: idF, condFields, unrecognized }
+}
+
+// 从一页记录里按编号找行。返回 {record, values} | null; 重号抛 dup-code。
+function findRowByCode(records, code, idFieldTitle) {
+  let found = null
+  let count = 0
+  for (const rec of records || []) {
+    const values = {}
+    for (const fv of rec.field_values || []) values[fv.field] = fv
+    if (fieldText(values[idFieldTitle]).trim() === code) {
+      count += 1
+      if (!found) found = { record: rec, values }
+    }
+  }
+  if (count > 1) throw soError('dup-code', '编号 ' + code + ' 在文档里有 ' + count + ' 行 (重号)')
+  return found
+}
+
+function cellNumber(values, title) {
+  const fv = values && values[title]
+  if (fv && typeof fv.number_value === 'number') return Math.max(0, Math.round(fv.number_value))
+  return 0
+}
+
+// ---- 主模块 ----
+
+function createSoDoc(ctx, opts) {
+  const options = opts || {}
+  const clientFactory = options.clientFactory || ((token) => new TdocClient(token))
+  const stateFile = () => path.join(ctx.userDataDir, 'so-doc.json')
+
+  function emptyState() {
+    return {
+      settings: { token: '', fileId: '', idField: '编号', nameField: '产品名称', sweepMinutes: 30 },
+      fieldMap: {},
+      ignoredTitles: {},
+      sheetOf: {},
+      ledger: [],
+      pending: [],
+      unrecognized: [],
+      stockCache: {},
+      lastSweep: null,
+    }
+  }
+
+  let state = emptyState()
+  try {
+    const parsed = JSON.parse(fs.readFileSync(stateFile(), 'utf8'))
+    if (parsed && parsed.settings) {
+      state = Object.assign(emptyState(), parsed)
+      state.settings = Object.assign(emptyState().settings, parsed.settings || {})
+    }
+  } catch (e) { /* 没有就用空状态 */ }
+
+  let pendingSeq = 0
+  let sweeping = false
+  let timer = null
+
+  function saveState() {
+    try {
+      fs.writeFileSync(stateFile(), JSON.stringify(state, null, 2))
+    } catch (e) {
+      console.warn('[so-doc] state save failed:', e && e.message)
+    }
+  }
+
+  function publicState() {
+    const s = state.settings
+    return {
+      settings: {
+        fileId: s.fileId || '',
+        idField: s.idField || '编号',
+        nameField: s.nameField || '产品名称',
+        sweepMinutes: s.sweepMinutes || 30,
+        tokenSet: !!s.token,
+      },
+      pending: state.pending,
+      ledger: state.ledger.slice(-50).reverse(),
+      unrecognized: state.unrecognized,
+      stockCache: state.stockCache,
+      lastSweep: state.lastSweep,
+      sweeping,
+    }
+  }
+
+  function sendState() {
+    const win = ctx.win
+    if (!win || win.isDestroyed()) return
+    win.webContents.send('so_state', publicState())
+  }
+
+  function makeClient() {
+    const s = state.settings
+    if (!s.token) throw soError('no-token', '腾讯文档 Token 未设置 (在「设置」里填)')
+    if (!s.fileId) throw soError('no-file', '文档 ID 未设置 (在「设置」里填)')
+    return clientFactory(s.token)
+  }
+
+  // ---- 待处理队列 ----
+  function pendingKey(p) {
+    if (p.saleKey) return p.type + '|' + p.saleKey
+    if (p.type === 'locate-failed') return p.type + '|' + p.code + '|' + p.condId
+    return p.type + '|' + (p.code || '') + '|' + (p.condId || '') + '|' + (p.itemId || '')
+  }
+  function upsertPending(entry) {
+    const key = pendingKey(entry)
+    const idx = state.pending.findIndex((p) => pendingKey(p) === key)
+    const full = Object.assign({}, entry, {
+      id: idx >= 0 ? state.pending[idx].id : 'pd_' + Date.now().toString(36) + (++pendingSeq),
+      at: new Date().toISOString(),
+    })
+    if (idx >= 0) state.pending[idx] = full
+    else state.pending.push(full)
+    return full
+  }
+  function removePendingBySaleKey(saleKey) {
+    state.pending = state.pending.filter((p) => p.saleKey !== saleKey)
+  }
+  function addLocatePending(record, reason) {
+    upsertPending({
+      type: 'locate-failed',
+      code: record.product_no,
+      condId: record.condition_id,
+      recordDbId: record._id,
+      reason: String(reason || ''),
+    })
+    saveState()
+    sendState()
+  }
+  function noteUnmatchedSale(sale) {
+    const platform = sale && sale.platform === 'yahoo' ? 'yahoo' : 'mercari'
+    const itemId = String((sale && sale.itemId) || '')
+    if (!itemId) return
+    upsertPending({
+      type: 'unmatched-sale',
+      saleKey: platform + ':' + itemId,
+      platform,
+      itemId,
+      nodeId: (sale && sale.nodeId) || '',
+      reason: '检测到卖出, 但没有记录绑定这个出品。请先在「待绑定」里扫描绑定, 再核对这笔卖出是否需要处理。',
+    })
+    saveState()
+    sendState()
+  }
+
+  // ---- 文档定位 ----
+  async function scanSheets(client, conditions) {
+    const s = state.settings
+    const tablesRes = await client.callTool('smartsheet.list_tables', { file_id: s.fileId })
+    const sheets = tablesRes.sheets || []
+    const infos = []
+    for (const sh of sheets) {
+      const fieldsRes = await client.callTool('smartsheet.list_fields', {
+        file_id: s.fileId,
+        sheet_id: sh.sheet_id,
+      })
+      const info = analyzeSheet(
+        sh,
+        fieldsRes.fields || [],
+        conditions,
+        s,
+        state.fieldMap,
+        state.ignoredTitles
+      )
+      info.fields = fieldsRes.fields || []
+      infos.push(info)
+    }
+    return infos
+  }
+
+  // prefetched: 可选 Map(sheetId -> records[]), 巡检时复用已拉取的行。
+  async function resolveLocation(record, client, conditions, prefetched) {
+    const code = record.product_no
+    const condId = record.condition_id
+    const infos = (await scanSheets(client, conditions)).filter((i) => i.isInventory)
+    if (!infos.length) throw soError('no-sheet', '文档里没有可用的库存子表 (缺编号字段或状况列)')
+    let candidates = infos
+    if (record.doc_sheet_id) {
+      const stored = infos.find((i) => i.sheetId === record.doc_sheet_id)
+      if (stored) candidates = [stored, ...infos.filter((i) => i !== stored)]
+    }
+    for (const info of candidates) {
+      const records = prefetched && prefetched.has(info.sheetId)
+        ? prefetched.get(info.sheetId)
+        : await fetchAllRecords(client, state.settings.fileId, info.sheetId)
+      const hit = findRowByCode(records, code, state.settings.idField)
+      if (hit) {
+        state.sheetOf[code] = { sheetId: info.sheetId, sheetTitle: info.sheetTitle }
+        const field = info.condFields.get(condId)
+        if (!field) {
+          throw soError('no-column', '子表「' + info.sheetTitle + '」里没有这个状况的列 (未映射)')
+        }
+        return {
+          sheetId: info.sheetId,
+          sheetTitle: info.sheetTitle,
+          recordId: hit.record.record_id,
+          field,
+          value: cellNumber(hit.values, field.field_title),
+        }
+      }
+    }
+    throw soError('no-row', '文档里找不到编号 ' + code)
+  }
+
+  async function persistLocation(record, loc) {
+    if (record.doc_sheet_id === loc.sheetId && record.doc_record_id === loc.recordId) return
+    try {
+      await ctx.inventory.updateListing(record._id, {
+        doc_sheet_id: loc.sheetId,
+        doc_record_id: loc.recordId,
+      })
+      record.doc_sheet_id = loc.sheetId
+      record.doc_record_id = loc.recordId
+    } catch (e) { /* 定位本身已成功, 落库失败不阻断 */ }
+  }
+
+  function cacheStock(code, condId, stock) {
+    state.stockCache[code + '|' + condId] = { stock, at: new Date().toISOString() }
+  }
+
+  async function locateRecord(record) {
+    const client = makeClient()
+    const conditions = await ctx.inventory.listConditions()
+    const loc = await resolveLocation(record, client, conditions)
+    await persistLocation(record, loc)
+    cacheStock(record.product_no, record.condition_id, loc.value)
+    saveState()
+    return loc
+  }
+
+  async function readStockForRecord(record) {
+    const loc = await locateRecord(record)
+    return loc.value
+  }
+
+  // ---- 卖出扣减 (唯一扣减入口) ----
+  async function adjustForSale(record, saleKey) {
+    const code = record.product_no
+    const condId = record.condition_id
+    const hit = state.ledger.find((e) => e.saleKey === saleKey)
+    if (hit) return { status: 'already', stock: hit.after }
+    let client
+    try {
+      client = makeClient()
+    } catch (e) {
+      upsertPending({
+        type: 'deduct-failed', saleKey, code, condId,
+        recordDbId: record._id, platform: record.platform, itemId: saleKey,
+        reason: e.message,
+      })
+      saveState(); sendState()
+      return { status: 'pending', stock: null }
+    }
+    try {
+      const conditions = await ctx.inventory.listConditions()
+      const loc = await resolveLocation(record, client, conditions)
+      await persistLocation(record, loc)
+      if (loc.value > 0) {
+        const after = loc.value - 1
+        await client.callTool('smartsheet.update_records', {
+          file_id: state.settings.fileId,
+          sheet_id: loc.sheetId,
+          records: [
+            { record_id: loc.recordId, field_values: [fvEntry(loc.field.field_title, { number_value: after })] },
+          ],
+        })
+        state.ledger.push({
+          saleKey, code, condId,
+          sheetId: loc.sheetId, recordId: loc.recordId,
+          before: loc.value, after,
+          at: new Date().toISOString(),
+        })
+        if (state.ledger.length > 500) state.ledger = state.ledger.slice(-500)
+        removePendingBySaleKey(saleKey)
+        cacheStock(code, condId, after)
+        saveState(); sendState()
+        return { status: 'deducted', stock: after }
+      }
+      upsertPending({
+        type: 'zero-stock', saleKey, code, condId,
+        recordDbId: record._id, platform: record.platform, itemId: saleKey,
+        reason: '卖出时文档库存已是 0, 没有扣减 (可能已超卖, 或文档库存还没补上)。',
+      })
+      cacheStock(code, condId, 0)
+      saveState(); sendState()
+      return { status: 'zero', stock: 0 }
+    } catch (e) {
+      upsertPending({
+        type: 'deduct-failed', saleKey, code, condId,
+        recordDbId: record._id, platform: record.platform, itemId: saleKey,
+        reason: String((e && e.message) || e),
+      })
+      saveState(); sendState()
+      return { status: 'pending', stock: null }
+    }
+  }
+
+  // ---- 分组下架评估: 库存已知就用已知的, 否则现读, 再不行用缓存 ----
+  async function evaluateGroup(code, condId, stockHint) {
+    let stock = stockHint != null ? stockHint : null
+    if (stock == null) {
+      const records = (await ctx.inventory.listListings(code)).filter((r) => r.condition_id === condId)
+      if (records.length) {
+        try {
+          stock = await readStockForRecord(records[0])
+        } catch (e) {
+          stock = null
+        }
+      }
+      if (stock == null) {
+        const c = state.stockCache[code + '|' + condId]
+        stock = c ? c.stock : null
+      }
+    }
+    if (stock == null) return { skipped: true }
+    if (ctx.soDelistWithStock) await ctx.soDelistWithStock(code, condId, stock)
+    return { stock }
+  }
+
+  // ---- 巡检 ----
+  async function sweepNow(trigger) {
+    if (sweeping) return { ok: false, error: '巡检正在进行中' }
+    sweeping = true
+    sendState()
+    const errors = []
+    let groupCount = 0
+    let deducted = 0
+    try {
+      const client = makeClient()
+      const conditions = await ctx.inventory.listConditions()
+      const infos = (await scanSheets(client, conditions)).filter((i) => i.isInventory)
+      state.unrecognized = infos.flatMap((i) => i.unrecognized || [])
+      const prefetched = new Map()
+      for (const info of infos) {
+        prefetched.set(info.sheetId, await fetchAllRecords(client, state.settings.fileId, info.sheetId))
+      }
+      const allRecords = await ctx.inventory.listListings()
+      const groups = new Map()
+      for (const r of allRecords) {
+        if (!r.product_no || !r.condition_id) continue
+        const key = r.product_no + '|' + r.condition_id
+        if (!groups.has(key)) groups.set(key, { code: r.product_no, condId: r.condition_id, records: [] })
+        groups.get(key).records.push(r)
+      }
+      groupCount = groups.size
+      for (const g of groups.values()) {
+        let stock = null
+        try {
+          const loc = await resolveLocation(g.records[0], client, conditions, prefetched)
+          await persistLocation(g.records[0], loc)
+          stock = loc.value
+          cacheStock(g.code, g.condId, stock)
+          state.pending = state.pending.filter(
+            (p) => !(p.type === 'locate-failed' && p.code === g.code && p.condId === g.condId)
+          )
+        } catch (e) {
+          upsertPending({ type: 'locate-failed', code: g.code, condId: g.condId, reason: String((e && e.message) || e) })
+          continue
+        }
+        // 先补扣之前失败的扣减 (zero-stock 不自动补扣: 那笔卖出需要人看)
+        const retries = state.pending.filter(
+          (p) => p.type === 'deduct-failed' && p.code === g.code && p.condId === g.condId
+        )
+        for (const p of retries) {
+          const rec = p.recordDbId ? await ctx.inventory.getListing(p.recordDbId).catch(() => null) : null
+          if (!rec) continue
+          const r = await adjustForSale(rec, p.saleKey)
+          if (r.status === 'deducted') {
+            deducted += 1
+            stock = r.stock
+          }
+        }
+        if (ctx.soDelistWithStock) {
+          try {
+            await ctx.soDelistWithStock(g.code, g.condId, stock)
+          } catch (e) {
+            errors.push(g.code + ': 下架评估失败 ' + String((e && e.message) || e))
+          }
+        }
+        // 补上架: 文档库存比在售数多, 且有卖完的记录等着补
+        if (stock > 0 && ctx.createRelistTaskForRecord) {
+          const fresh = (await ctx.inventory.listListings(g.code)).filter((r) => r.condition_id === g.condId)
+          const liveCount = fresh.filter((r) => r.listing_id && r.listing_state === 'live').length
+          let allowance = stock - liveCount
+          if (allowance > 0) {
+            const sold = fresh
+              .filter((r) => r.listing_state === 'sold' && r.auto_restock)
+              .filter((r) => r.quota == null || Number(r.sold_count || 0) < Number(r.quota))
+              .sort((a, b) => String(a.state_at || a.createdAt || '').localeCompare(String(b.state_at || b.createdAt || '')))
+            for (const rec of sold) {
+              if (allowance <= 0) break
+              try {
+                ctx.createRelistTaskForRecord(rec, true, 'so-sweep')
+                allowance -= 1
+              } catch (e) { /* 已有补货任务等情况: 跳过 */ }
+            }
+          }
+        }
+      }
+      state.lastSweep = { at: new Date().toISOString(), trigger: trigger || 'manual', groups: groupCount, deducted, errors }
+      saveState()
+      if (ctx.sendInventoryMeta) ctx.sendInventoryMeta()
+      return { ok: true }
+    } catch (e) {
+      errors.push(String((e && e.message) || e))
+      state.lastSweep = { at: new Date().toISOString(), trigger: trigger || 'manual', groups: groupCount, deducted, errors }
+      saveState()
+      return { ok: false, error: String((e && e.message) || e) }
+    } finally {
+      sweeping = false
+      sendState()
+    }
+  }
+
+  function start() {
+    if (timer) clearInterval(timer)
+    const mins = Math.max(5, Number(state.settings.sweepMinutes || 30))
+    timer = setInterval(() => {
+      if (state.settings.token && state.settings.fileId) {
+        sweepNow('timer').catch(() => {})
+      }
+    }, mins * 60 * 1000)
+    if (timer.unref) timer.unref()
+    const first = setTimeout(() => {
+      if (state.settings.token && state.settings.fileId) {
+        sweepNow('startup').catch(() => {})
+      }
+    }, 45000)
+    if (first.unref) first.unref()
+  }
+
+  function saveSettings(data) {
+    const s = state.settings
+    if (data && typeof data.token === 'string' && data.token !== '') s.token = data.token.trim()
+    if (data && data.clearToken) s.token = ''
+    if (data && typeof data.fileId === 'string') s.fileId = data.fileId.trim()
+    if (data && typeof data.idField === 'string' && data.idField.trim()) s.idField = data.idField.trim()
+    if (data && typeof data.nameField === 'string' && data.nameField.trim()) s.nameField = data.nameField.trim()
+    if (data && data.sweepMinutes != null) {
+      const n = Math.round(Number(data.sweepMinutes))
+      if (Number.isFinite(n) && n >= 5) s.sweepMinutes = n
+    }
+    saveState()
+    start()
+    sendState()
+  }
+
+  return {
+    adjustForSale,
+    readStockForRecord,
+    locateRecord,
+    evaluateGroup,
+    sweepNow,
+    noteUnmatchedSale,
+    addLocatePending,
+    saveSettings,
+    sendState,
+    start,
+    persist: saveState,
+    getState: () => state,
+    publicState,
+  }
+}
+
+function registerSoIpc(ctx, soDoc) {
+  ipcMain.on('so_get_state', () => {
+    soDoc.sendState()
+  })
+
+  ipcMain.on('so_save_settings', (e, data) => {
+    try {
+      soDoc.saveSettings(data || {})
+      e.sender.send('so_result', { ok: true, action: 'settings' })
+    } catch (err) {
+      e.sender.send('so_result', { ok: false, action: 'settings', error: String((err && err.message) || err) })
+    }
+  })
+
+  ipcMain.on('so_sweep_now', async (e) => {
+    const r = await soDoc.sweepNow('manual')
+    e.sender.send('so_result', { ok: r.ok, action: 'sweep', error: r.error || null })
+  })
+
+  // 绑定: 建出品记录 (编号+状况+链接), 然后立刻去文档定位那一行。
+  // 定位失败也保留记录, 失败原因进待处理 —— 记录先行, 文档慢慢对齐。
+  ipcMain.on('so_bind', async (e, data) => {
+    const reply = (payload) => e.sender.send('so_bind_result', payload)
+    try {
+      const platform = data && data.platform === 'yahoo' ? 'yahoo' : 'mercari'
+      const code = String((data && data.code) || '').trim()
+      const condId = (data && data.condition_id) || null
+      if (!code) return reply({ ok: false, error: '编号不能为空' })
+      if (!condId) return reply({ ok: false, error: '请选择状况' })
+      const listingId = parseListingId(platform, (data && (data.listingId || data.itemUrl)) || '')
+      if (!listingId) return reply({ ok: false, error: '出品链接 / ID 无效' })
+      const saved = await ctx.inventory.saveListing({
+        product_no: code,
+        condition_id: condId,
+        platform,
+        itemUrl: (data && data.itemUrl) || listingId,
+        auto_restock: !!(data && data.auto_restock),
+        auto_delist: !!(data && data.auto_delist),
+        node_id: (data && data.node_id) || '',
+        listing_state: 'live',
+      })
+      if (!saved.ok) return reply({ ok: false, error: saved.error || '记录创建失败' })
+      const record = saved.listing
+      let located = false
+      let locError = null
+      let stock = null
+      try {
+        const loc = await soDoc.locateRecord(record)
+        located = true
+        stock = loc.value
+      } catch (err) {
+        locError = String((err && err.message) || err)
+        soDoc.addLocatePending(record, locError)
+      }
+      if (ctx.sendInventoryMeta) ctx.sendInventoryMeta()
+      soDoc.sendState()
+      reply({ ok: true, recordId: record._id, located, stock, error: locError })
+    } catch (err) {
+      reply({ ok: false, error: String((err && err.message) || err) })
+    }
+  })
+
+  // 未识别的数字列 → 人工确认后成为一个状况 (进状况字典 + 记住 field_id)。
+  ipcMain.on('so_confirm_column', async (e, data) => {
+    try {
+      const title = String((data && data.title) || '').trim()
+      const sheetId = String((data && data.sheetId) || '')
+      const fieldId = String((data && data.fieldId) || '')
+      if (!title || !sheetId || !fieldId) throw new Error('参数不完整')
+      const result = await ctx.inventory.saveCondition({ name: title })
+      if (!result.ok) throw new Error(result.error || '状况创建失败')
+      const st = soDoc.getState()
+      if (!st.fieldMap[sheetId]) st.fieldMap[sheetId] = {}
+      st.fieldMap[sheetId][result.condition._id] = { fieldId, title }
+      st.unrecognized = st.unrecognized.filter((u) => !(u.sheetId === sheetId && u.fieldId === fieldId))
+      soDoc.persist()
+      soDoc.sendState()
+      if (ctx.sendInventoryMeta) ctx.sendInventoryMeta()
+      e.sender.send('so_result', { ok: true, action: 'confirm-column' })
+    } catch (err) {
+      e.sender.send('so_result', { ok: false, action: 'confirm-column', error: String((err && err.message) || err) })
+    }
+  })
+
+  ipcMain.on('so_ignore_column', (e, data) => {
+    try {
+      const sheetId = String((data && data.sheetId) || '')
+      const title = String((data && data.title) || '')
+      const st = soDoc.getState()
+      if (!st.ignoredTitles[sheetId]) st.ignoredTitles[sheetId] = []
+      if (title && !st.ignoredTitles[sheetId].includes(title)) st.ignoredTitles[sheetId].push(title)
+      st.unrecognized = st.unrecognized.filter((u) => !(u.sheetId === sheetId && u.title === title))
+      soDoc.persist()
+      soDoc.sendState()
+      e.sender.send('so_result', { ok: true, action: 'ignore-column' })
+    } catch (err) {
+      e.sender.send('so_result', { ok: false, action: 'ignore-column', error: String((err && err.message) || err) })
+    }
+  })
+
+  ipcMain.on('so_pending_retry', async (e, data) => {
+    try {
+      const id = (data && data.id) || ''
+      const st = soDoc.getState()
+      const p = st.pending.find((x) => x.id === id)
+      if (!p) throw new Error('待处理条目不存在')
+      if (p.type !== 'deduct-failed') throw new Error('这一条不能自动重试 (需要人工核对)')
+      const rec = p.recordDbId ? await ctx.inventory.getListing(p.recordDbId) : null
+      if (!rec) throw new Error('对应的出品记录已不存在')
+      const r = await soDoc.adjustForSale(rec, p.saleKey)
+      e.sender.send('so_result', {
+        ok: r.status === 'deducted' || r.status === 'already',
+        action: 'pending-retry',
+        error: r.status === 'deducted' || r.status === 'already' ? null : '重试后状态: ' + r.status,
+      })
+    } catch (err) {
+      e.sender.send('so_result', { ok: false, action: 'pending-retry', error: String((err && err.message) || err) })
+    }
+  })
+
+  ipcMain.on('so_pending_dismiss', (e, data) => {
+    const id = (data && data.id) || ''
+    const st = soDoc.getState()
+    st.pending = st.pending.filter((x) => x.id !== id)
+    soDoc.persist()
+    soDoc.sendState()
+    e.sender.send('so_result', { ok: true, action: 'pending-dismiss' })
+  })
+}
+
+module.exports = { createSoDoc, registerSoIpc, analyzeSheet, findRowByCode, cellNumber, fieldText }
