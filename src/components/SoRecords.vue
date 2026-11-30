@@ -3,7 +3,7 @@
   // 本地不存库存, 这里也没有任何改库存的入口。
   import { computed, ref } from 'vue';
   import {
-    listings, conditions, conditionName, nodeLabel, platformName, urlClick,
+    listings, conditions, conditionName, nodes, nodeLabel, platformName, urlClick,
     docStockOf, saveListingFlags, setListingState, deleteListingById,
     relistListing, delistListingNow, relistListingNow, soState, fmtLocal,
   } from '../store';
@@ -86,8 +86,18 @@
             <div class="sub">{{ fmtDate(record.listed_at) }} 上架</div>
           </template>
         </a-table-column>
-        <a-table-column title="节点" :width="110">
-          <template #default="{ record }">{{ nodeLabel(record.node_id) }}</template>
+        <a-table-column title="节点" :width="130">
+          <template #default="{ record }">
+            <a-select
+              :value="record.node_id || undefined"
+              size="small"
+              placeholder="未分配"
+              style="width: 118px"
+              @change="(v) => saveListingFlags({ id: record._id, node_id: v || '' })"
+            >
+              <a-select-option v-for="n in nodes" :key="n._id" :value="n._id">{{ nodeLabel(n._id) }}</a-select-option>
+            </a-select>
+          </template>
         </a-table-column>
         <a-table-column title="状态" :width="130">
           <template #default="{ record }">

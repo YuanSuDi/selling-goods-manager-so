@@ -53,6 +53,7 @@ function registerInventoryIpc(ctx) {
       const $set = {}
       if (data && data.auto_restock !== undefined) $set.auto_restock = !!data.auto_restock
       if (data && data.auto_delist !== undefined) $set.auto_delist = !!data.auto_delist
+      if (data && data.node_id !== undefined) $set.node_id = String(data.node_id || '')
       if (data && data.quota !== undefined) {
         $set.quota = data.quota === '' || data.quota == null ? null : Math.max(0, Number(data.quota))
       }

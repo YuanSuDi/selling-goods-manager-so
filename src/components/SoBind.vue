@@ -67,6 +67,7 @@
     if (!manual.itemUrl.trim()) return showError('请粘贴出品链接');
     if (!manual.code.trim()) return showError('请填写编号');
     if (!manual.condId) return showError('请选择状况');
+    if (!manual.node_id) return showError('请选择节点');
     soBind({
       platform: manual.platform,
       node_id: manual.node_id || '',
@@ -125,7 +126,7 @@
       <a-select v-model:value="manual.condId" placeholder="状况" style="width: 150px">
         <a-select-option v-for="c in conditions" :key="c._id" :value="c._id">{{ c.name }}</a-select-option>
       </a-select>
-      <a-select v-model:value="manual.node_id" placeholder="节点 (可空)" allow-clear style="width: 150px">
+      <a-select v-model:value="manual.node_id" placeholder="节点 (必选)" style="width: 150px">
         <a-select-option v-for="n in nodes" :key="n._id" :value="n._id">{{ nodeLabel(n._id) }}</a-select-option>
       </a-select>
       <a-button type="primary" size="small" @click="bindManual">绑定</a-button>
