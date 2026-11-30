@@ -30,4 +30,4 @@ pnpm-debug.log*
 /img/
 /public/img/
 /BaiduSyncdisk/
-/tmp/
+/tmp/*.legacy-bak/

@@ -53,7 +53,7 @@ const MIME = {
 
 function createManagerServer(options) {
   const opts = options || {};
-  const port = opts.port || 17341;
+  const port = opts.port || 17342;
   const token = opts.token || "";
   const imageRoots = (opts.imageRoots || []).map((r) => path.resolve(r));
   const onTaskCreated = typeof opts.onTaskCreated === "function" ? opts.onTaskCreated : null;
@@ -488,7 +488,7 @@ module.exports = { createManagerServer };
 // 単体テスト用: `node src/manager-server.js` で起動できる。
 if (require.main === module) {
   const srv = createManagerServer({
-    port: Number(process.env.FC_MANAGER_PORT || 17341),
+    port: Number(process.env.FC_MANAGER_PORT || 17342),
     token: process.env.FC_MANAGER_TOKEN || "dev-token",
     imageRoots: [process.cwd()],
     onTaskCreated: (t) => console.log("[manager-server] task created:", t.id, t.platform, t.title),

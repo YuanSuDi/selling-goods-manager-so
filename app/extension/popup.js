@@ -107,7 +107,7 @@
     const cfg = res.managerConfig || {};
     mgrEls.enabled.checked = !!cfg.enabled;
     if (document.activeElement !== mgrEls.baseUrl) {
-      mgrEls.baseUrl.value = cfg.baseUrl || "http://127.0.0.1:17341";
+      mgrEls.baseUrl.value = cfg.baseUrl || "http://127.0.0.1:17342";
     }
     if (document.activeElement !== mgrEls.token) {
       mgrEls.token.value = cfg.token || "";

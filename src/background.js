@@ -78,7 +78,7 @@ function reportImageWorkflowError(sender, operation, error) {
 // （拡張機能のポップアップに同じトークンを入力して使う）。
 // タスクは tasks.db にも保存し、再起動時に pending 分を復元する。
 let managerServer = null
-let managerInfo = { port: 17341, token: '', running: false }
+let managerInfo = { port: 17342, token: '', running: false }
 
 // ---- 同梱拡張の配置（v0.2.18） ------------------------------------------
 // インストール済みアプリに同梱された FurimaCopy 拡張（app/extension）を、
@@ -338,10 +338,10 @@ function startManagerServer() {
   }
   if (!cfg.token) {
     cfg.token = crypto.randomBytes(16).toString('hex')
-    cfg.port = cfg.port || 17341
+    cfg.port = cfg.port || 17342
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2))
   }
-  managerInfo = { port: cfg.port || 17341, token: cfg.token, running: false }
+  managerInfo = { port: cfg.port || 17342, token: cfg.token, running: false }
   // 同梱拡張の配置（v0.2.18）: 配置先は manager.json の extPaths（モーダル
   // から手入力可能）。未設定なら従来の 2 フォルダを既定値にする。
   currentExtDeployPaths = Array.isArray(cfg.extPaths)
@@ -1505,7 +1505,7 @@ function setupAutoUpdater() {
   updaterTimer = setInterval(() => checkUpdates(false), UPDATE_CHECK_INTERVAL_MS)
 }
 
-// 二重起動防止：ロックを取れなかった側は即終了する（DB とポート 17341 の
+// 二重起動防止：ロックを取れなかった側は即終了する（DB とポート 17342 の
 // 二重使用を防ぐ）。二つ目が起動されたら既存ウィンドウを前面に出す。
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
 if (!gotSingleInstanceLock) {

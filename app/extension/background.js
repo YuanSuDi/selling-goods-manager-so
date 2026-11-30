@@ -222,7 +222,7 @@ const TODO_SCAN_ALARM = "fcMercariTodoScan";
 const YAHOO_SCAN_ALARM = "fcYahooSoldScan";
 const MANAGER_DEFAULTS = {
   enabled: false,
-  baseUrl: "http://127.0.0.1:17341",
+  baseUrl: "http://127.0.0.1:17342",
   token: "",
   todoScanEnabled: false,
   todoScanInterval: 5,
@@ -1897,7 +1897,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
       const config = await setManagerConfig({
         enabled: !!msg.enabled,
-        baseUrl: String(msg.baseUrl || "").trim() || "http://127.0.0.1:17341",
+        baseUrl: String(msg.baseUrl || "").trim() || "http://127.0.0.1:17342",
         token: String(msg.token || "").trim(),
         todoScanEnabled,
         todoScanInterval: interval,
