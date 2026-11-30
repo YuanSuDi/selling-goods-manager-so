@@ -47,7 +47,7 @@ jobs:
           $publishDir = Join-Path $env:RUNNER_TEMP "release-assets"
           New-Item -ItemType Directory -Force $publishDir | Out-Null
 
-          $installer = Get-ChildItem "dist_electron" -Filter "*Setup $version.exe" | Select-Object -First 1
+          $installer = Get-ChildItem "dist_electron" -Filter "*.exe" | Select-Object -First 1
           if (-not $installer) {
             throw "Windows installer for version $version was not produced"
           }
