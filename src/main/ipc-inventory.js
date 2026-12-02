@@ -102,6 +102,11 @@ function registerInventoryIpc(ctx) {
         if (data.listing_state !== cur.listing_state) $set.state_at = new Date().toISOString()
       }
       if (data.sold_count !== undefined) $set.sold_count = Math.max(0, Number(data.sold_count) || 0)
+      if (data.price !== undefined) {
+        $set.price = data.price != null && data.price !== '' && Number(data.price) > 0
+          ? Math.round(Number(data.price))
+          : null
+      }
       if (data.auto_restock !== undefined) $set.auto_restock = !!data.auto_restock
       if (data.auto_delist !== undefined) $set.auto_delist = !!data.auto_delist
       if (

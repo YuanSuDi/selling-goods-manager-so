@@ -83,6 +83,7 @@ async function applyCodeScanResult(ctx, task) {
       code,
       candidates,
       conditionText: r.condition || null,
+      price: r.price != null && Number(r.price) > 0 ? Math.round(Number(r.price)) : null,
       at: new Date().toISOString(),
     }
   }

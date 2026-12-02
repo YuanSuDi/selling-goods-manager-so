@@ -57,10 +57,12 @@
       // 状况不给默认值 (以前默认新品, 忘改就绑错库存桶)。预填只有
       // 两个来源: 体检建议 (同编号已有记录的状况) 和平台状况识别映射。
       const fromMap = autoCondId(issue);
+      const scanned = codeResults.value[issue.listingId];
       forms[issue.key] = {
         code: (issue.suggestion && issue.suggestion.product_no) || guessCode(issue.title),
         condId: issue.condition_id || (issue.suggestion && issue.suggestion.condition_id) || fromMap,
         condAuto: !issue.condition_id && !(issue.suggestion && issue.suggestion.condition_id) && !!fromMap,
+        price: scanned && scanned.price ? scanned.price : undefined,
         autoRestock: true,
         autoDelist: false,
       };
@@ -78,6 +80,7 @@
       itemUrl: issue.listingUrl,
       code: f.code.trim(),
       condition_id: f.condId,
+      price: f.price != null && Number(f.price) > 0 ? Math.round(Number(f.price)) : null,
       auto_restock: f.autoRestock,
       auto_delist: f.autoDelist,
     });
@@ -128,6 +131,8 @@
         const ac = autoCondId(issue);
         if (ac) { f.condId = ac; f.condAuto = true; }
       }
+      // 价格还空着时用扫描到的商品页价格回填; 手填过的不覆盖。
+      if ((f.price == null || f.price === '') && r.price) f.price = r.price;
     }
   }, { deep: true });
   // 商品页标注的状况原文, 灰字参考显示。
@@ -185,6 +190,7 @@
     code: '',
     condId: undefined,
     node_id: '',
+    price: undefined,
     autoRestock: true,
     autoDelist: false,
   });
@@ -199,10 +205,12 @@
       itemUrl: manual.itemUrl.trim(),
       code: manual.code.trim(),
       condition_id: manual.condId,
+      price: manual.price != null && Number(manual.price) > 0 ? Math.round(Number(manual.price)) : null,
       auto_restock: manual.autoRestock,
       auto_delist: manual.autoDelist,
     });
     manual.itemUrl = '';
+    manual.price = undefined;
   };
 </script>
 
@@ -252,6 +260,12 @@
         </a-select>
         <a-tag v-if="formFor(issue).condAuto" color="blue">自动识别</a-tag>
         <span v-if="condHint(issue)" class="condhint">商品页状况: {{ condHint(issue) }}</span>
+        <a-input-number
+          v-model:value="formFor(issue).price"
+          placeholder="价格 ¥"
+          :min="1"
+          style="width: 110px"
+        />
         <span class="sw">自动补货 <a-switch v-model:checked="formFor(issue).autoRestock" size="small" /></span>
         <span class="sw">自动下架 <a-switch v-model:checked="formFor(issue).autoDelist" size="small" /></span>
         <a-button type="primary" size="small" @click="bindIssue(issue)">绑定</a-button>
@@ -282,6 +296,7 @@
       <a-select v-model:value="manual.node_id" placeholder="节点 (必选)" style="width: 150px">
         <a-select-option v-for="n in nodes" :key="n._id" :value="n._id">{{ nodeLabel(n._id) }}</a-select-option>
       </a-select>
+      <a-input-number v-model:value="manual.price" placeholder="价格 ¥" :min="1" style="width: 110px" />
       <a-button type="primary" size="small" @click="bindManual">绑定</a-button>
     </div>
 

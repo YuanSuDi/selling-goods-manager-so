@@ -103,7 +103,7 @@
   const editForm = reactive({
     id: '', product_no: '', condition_id: undefined, platform: 'mercari',
     listing_ref: '', node_id: '', listing_state: 'live',
-    sold_count: 0, auto_restock: false, auto_delist: false,
+    sold_count: 0, price: undefined, auto_restock: false, auto_delist: false,
   });
   const openEdit = (r) => {
     Object.assign(editForm, {
@@ -115,6 +115,7 @@
       node_id: r.node_id || '',
       listing_state: r.listing_state || 'live',
       sold_count: r.sold_count || 0,
+      price: r.price != null ? r.price : undefined,
       auto_restock: !!r.auto_restock,
       auto_delist: !!r.auto_delist,
     });
@@ -133,6 +134,7 @@
       node_id: editForm.node_id || '',
       listing_state: editForm.listing_state,
       sold_count: editForm.sold_count,
+      price: editForm.price != null && Number(editForm.price) > 0 ? Math.round(Number(editForm.price)) : null,
       auto_restock: editForm.auto_restock,
       auto_delist: editForm.auto_delist,
     });
@@ -336,6 +338,9 @@
             </a-select>
           </template>
         </a-table-column>
+        <a-table-column title="价格" :width="90">
+          <template #default="{ record }">{{ record.price ? '¥' + Number(record.price).toLocaleString('ja-JP') : '—' }}</template>
+        </a-table-column>
         <a-table-column title="已售" :width="60">
           <template #default="{ record }">{{ record.sold_count || 0 }}</template>
         </a-table-column>
@@ -480,6 +485,8 @@
         </a-select>
         <label>已售</label>
         <a-input-number v-model:value="editForm.sold_count" :min="0" style="width: 100%" />
+        <label>价格 ¥</label>
+        <a-input-number v-model:value="editForm.price" :min="1" placeholder="未设置可留空" style="width: 100%" />
         <label>自动补货</label>
         <a-switch v-model:checked="editForm.auto_restock" />
         <label>自动下架</label>

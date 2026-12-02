@@ -557,9 +557,14 @@ function startManagerServer() {
       if (inventory) {
         const record = await inventory.getListing(task.listing_id).catch(() => null)
         if (record) {
-          await inventory.updateListing(record._id, {
+          const upd = {
             error: task.result && task.result.ok ? null : (task.result && task.result.message) || '改价失败',
-          }).catch(() => {})
+          }
+          // 改价成功したらレコードの価格も新しい価格に更新する。
+          if (task.result && task.result.ok && task.newPrice != null && Number(task.newPrice) > 0) {
+            upd.price = Math.round(Number(task.newPrice))
+          }
+          await inventory.updateListing(record._id, upd).catch(() => {})
           sendInventoryMeta()
         }
       }

@@ -796,6 +796,7 @@ function registerSoIpc(ctx, soDoc) {
         auto_delist: !!(data && data.auto_delist),
         node_id: (data && data.node_id) || '',
         listing_state: 'live',
+        price: data && data.price != null && Number(data.price) > 0 ? Math.round(Number(data.price)) : null,
       })
       if (!saved.ok) return reply({ ok: false, error: saved.error || '记录创建失败' })
       const record = saved.listing
@@ -949,6 +950,7 @@ function registerSoIpc(ctx, soDoc) {
             node_id: nodeId,
             auto_restock: !!source.auto_restock,
             auto_delist: !!source.auto_delist,
+            price: source.price != null && Number(source.price) > 0 ? Math.round(Number(source.price)) : null,
           })
           if (!saved.ok) { skipped.push(platform + ': ' + (saved.error || '记录创建失败')); continue }
           record = saved.listing

@@ -311,6 +311,11 @@ function createInventoryV2(dbs) {
         node_id: data.node_id != null ? String(data.node_id) : rec.node_id || '',
         updatedAt: now,
       }
+      if (data.price !== undefined) {
+        $set.price = data.price != null && data.price !== '' && Number(data.price) > 0
+          ? Math.round(Number(data.price))
+          : null
+      }
       if (data.auto_delist !== undefined) $set.auto_delist = !!data.auto_delist
       // 手で生きたリンクを結んだ = 出品中として扱う。ID が変わった場合は
       // 出品時刻も付け替える（下架の残存優先順位は listed_at 基準）。
@@ -335,6 +340,9 @@ function createInventoryV2(dbs) {
       auto_restock: autoRestock,
       auto_delist: !!(data && data.auto_delist),
       quota: data.quota != null && data.quota !== '' ? Math.max(0, Number(data.quota)) : null,
+      price: data.price != null && data.price !== '' && Number(data.price) > 0
+        ? Math.round(Number(data.price))
+        : null,
       sold_count: 0,
       status: 'active',
       error: null,
@@ -375,6 +383,9 @@ function createInventoryV2(dbs) {
       auto_restock: !!(data && data.auto_restock),
       auto_delist: !!(data && data.auto_delist),
       quota: null,
+      price: data.price != null && data.price !== '' && Number(data.price) > 0
+        ? Math.round(Number(data.price))
+        : null,
       sold_count: 0,
       status: 'active',
       error: null,

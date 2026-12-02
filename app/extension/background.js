@@ -2826,6 +2826,7 @@ async function executeCodeScanTask(cfg, task) {
         }
         one.texts = got.texts;
         one.condition = got.condition;
+        one.price = got.price != null ? got.price : null;
       } catch (e) {
         one.error = String((e && e.message) || e);
       }
@@ -2917,15 +2918,84 @@ async function readDescriptionTexts(tabId) {
             }
           }
         } catch (e) {}
-        return { texts, condition };
+        // 価格: バインド時にレコードへ保存するため、商品ページの
+        // 現在価格も一緒に拾う (読めなければ null)。
+        let price = null;
+        try {
+          const nd = document.getElementById("__NEXT_DATA__");
+          if (nd && nd.textContent) {
+            const json = JSON.parse(nd.textContent);
+            const idm = location.pathname.match(/\/item\/(m\d+)/);
+            const wantId = idm && idm[1];
+            const cands = [];
+            let nodes = 0;
+            const walk = (node, depth) => {
+              if (!node || typeof node !== "object" || depth > 12 || nodes > 6000) return;
+              nodes += 1;
+              if (
+                !Array.isArray(node) &&
+                typeof node.price === "number" && node.price > 0 &&
+                typeof node.name === "string" && node.id != null
+              ) {
+                cands.push({ id: String(node.id), price: node.price });
+              }
+              for (const k of Object.keys(node)) walk(node[k], depth + 1);
+            };
+            walk(json, 0);
+            const mine = cands.find((c) => c.id === wantId);
+            if (mine) price = mine.price;
+            else if (cands.length === 1) price = cands[0].price;
+          }
+        } catch (e) {}
+        if (price == null) {
+          try {
+            for (const s of document.querySelectorAll(
+              'script[type="application/ld+json"]'
+            )) {
+              const j = JSON.parse(s.textContent);
+              const offers = Array.isArray(j.offers) ? j.offers[0] : j.offers;
+              if (offers && offers.price != null) {
+                price = Number(offers.price);
+                break;
+              }
+            }
+          } catch (e) {}
+        }
+        if (price == null) {
+          const parseAmt = (t) => {
+            const n = Number(String(t || "").replace(/[^\d]/g, ""));
+            return Number.isFinite(n) && n > 0 ? n : null;
+          };
+          const pEl = document.querySelector('[data-testid="price"]');
+          if (pEl) price = parseAmt(pEl.textContent);
+          if (price == null) {
+            const els = Array.from(
+              document.querySelectorAll("dt, th, span, div, p, li")
+            );
+            const hit = els.find(
+              (el) =>
+                /^(現在価格|即決価格|価格)$/.test((el.textContent || "").trim()) &&
+                el.children.length === 0
+            );
+            if (hit) {
+              const row = hit.closest("li, tr, div, dl") || hit.parentElement;
+              if (row) price = parseAmt(row.textContent.replace(/入札|送料|税/g, ""));
+            }
+          }
+        }
+        return { texts, condition, price };
       },
     })
     .catch(() => null);
   const data = results && results[0] && results[0].result;
   if (data && Array.isArray(data.texts)) {
-    return { texts: data.texts, condition: data.condition || null };
+    return {
+      texts: data.texts,
+      condition: data.condition || null,
+      price: data.price != null && Number(data.price) > 0 ? Number(data.price) : null,
+    };
   }
-  return { texts: [], condition: null };
+  return { texts: [], condition: null, price: null };
 }
 
 // 改价タスク: 在售出品の価格を変更する。
