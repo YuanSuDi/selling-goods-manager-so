@@ -3033,26 +3033,61 @@ async function runMercariPriceChange(task, price) {
   if (!clicked) throw new Error("「変更する」ボタンが見つかりませんでした");
   await waitForTabComplete(tabId, 45000).catch(() => {});
   await remoteSleep(2500);
-  // 検証: 商品ページの JSON-LD 価格が新価格と一致すること。
+  // 検証: 商品ページの現在価格が新価格と一致すること。読み取りは
+  // readers/mercari.js と同じ経路 (__NEXT_DATA__ の item オブジェクト、
+  // 保険に [data-testid="price"] の表示価格)。JSON-LD には価格が
+  // 載らないため、初版の JSON-LD 検証は実機で null になった
+  // (価格自体は変わっていたのにタスクが失敗扱いになった)。
   await chrome.tabs.update(tabId, { url: "https://jp.mercari.com/item/" + itemId, active: true });
   await waitForTabComplete(tabId, 45000);
   await remoteSleep(2000);
-  const actual = await chrome.scripting
-    .executeScript({
-      target: { tabId },
-      func: () => {
-        try {
-          for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
-            const j = JSON.parse(s.textContent);
-            const offers = Array.isArray(j.offers) ? j.offers[0] : j.offers;
-            if (offers && offers.price != null) return Number(offers.price);
+  const readActual = async () =>
+    await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        args: [itemId],
+        func: (wantId) => {
+          try {
+            const el = document.getElementById("__NEXT_DATA__");
+            if (el && el.textContent) {
+              const json = JSON.parse(el.textContent);
+              const cands = [];
+              let nodes = 0;
+              const walk = (node, depth) => {
+                if (!node || typeof node !== "object" || depth > 12 || nodes > 6000) return;
+                nodes += 1;
+                if (!Array.isArray(node)) {
+                  if (
+                    typeof node.price === "number" && node.price > 0 &&
+                    typeof node.name === "string" && node.id != null
+                  ) {
+                    cands.push({ id: String(node.id), price: node.price });
+                  }
+                }
+                for (const k of Object.keys(node)) walk(node[k], depth + 1);
+              };
+              walk(json, 0);
+              const mine = cands.find((c) => c.id === wantId);
+              if (mine) return mine.price;
+              if (cands.length === 1) return cands[0].price;
+              if (cands.length > 1) return null;
+            }
+          } catch (e) {}
+          const priceEl = document.querySelector('[data-testid="price"]');
+          if (priceEl) {
+            const n = Number(String(priceEl.textContent || "").replace(/[^\d]/g, ""));
+            if (Number.isFinite(n) && n > 0) return n;
           }
-        } catch (e) {}
-        return null;
-      },
-    })
-    .then((r) => (r[0] ? r[0].result : null))
-    .catch(() => null);
+          return null;
+        },
+      })
+      .then((r) => (r[0] ? r[0].result : null))
+      .catch(() => null);
+  let actual = await readActual();
+  for (let i = 0; i < 4 && actual == null; i++) {
+    await remoteSleep(2000);
+    actual = await readActual();
+  }
   if (actual !== price) {
     throw new Error("改价後の価格を確認できませんでした (商品ページ: " + actual + ")");
   }
