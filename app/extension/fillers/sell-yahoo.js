@@ -1838,20 +1838,62 @@
     } catch (e) { /* noop */ }
   }
 
-  function findYahooSubmitButton(exclude) {
+  function visibleButtonText(el) {
+    return (el.innerText || el.value || "").replace(/\s+/g, " ").trim();
+  }
+
+  function visibleButtons() {
     const visible = (el) => {
       const s = getComputedStyle(el);
       return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
     };
-    const cands = Array.from(
+    return Array.from(
       document.querySelectorAll('button, input[type="submit"], input[type="button"]')
     ).filter(visible);
+  }
+
+  function dumpVisibleButtons() {
+    try {
+      const texts = visibleButtons()
+        .map((el) => visibleButtonText(el))
+        .filter(Boolean)
+        .slice(0, 25);
+      return texts.length ? " ページ上のボタン: " + texts.join(" / ") : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // 入力フォームの進行ボタン。実機確認 (2026-12-02): このフォームに
+  // 「出品する」ボタンは無く、<input type="button" id="submit_form_btn"
+  // class="Button Button--proceed" value="確認する"> で確認ページへ進む。
+  function findYahooProceedButton() {
+    const byId = document.getElementById("submit_form_btn");
+    if (byId && visibleButtons().includes(byId)) return byId;
+    const cands = visibleButtons();
     return (
+      cands.find(
+        (el) => el.classList.contains("Button--proceed") && visibleButtonText(el).includes("確認する")
+      ) ||
       cands.find((el) => {
-        if (el === exclude) return false;
-        const t = (el.innerText || el.value || "").replace(/\s+/g, " ").trim();
-        return t.includes("出品する") && !t.includes("キャンセル") && !t.includes("一時保存");
-      }) || null
+        const t = visibleButtonText(el);
+        return t.includes("出品する") && !t.includes("キャンセル") && !t.includes("一時保存") && !t.includes("修正する");
+      }) ||
+      null
+    );
+  }
+
+  // 確認 (プレビュー) ページの最終ボタン。編集フローの js-btnEditSubmit と
+  // 同じ命名パターン (js-btnSubmit) を優先し、無ければ「出品する」文言で探す。
+  function findYahooConfirmButton() {
+    const cands = visibleButtons();
+    return (
+      cands.find((el) => el.classList.contains("js-btnSubmit") || el.classList.contains("btnSubmit")) ||
+      cands.find((el) => {
+        const t = visibleButtonText(el);
+        return t.includes("出品する") && !t.includes("修正する") && !t.includes("キャンセル") && !t.includes("一時保存");
+      }) ||
+      null
     );
   }
 
@@ -1884,39 +1926,101 @@
   }
 
   async function submitYahooListing(req) {
-    const btn = findYahooSubmitButton(null);
+    const btn = findYahooProceedButton();
     if (!btn) {
-      await writeYahooSubmitReport(req, { ok: false, message: "出品ボタンが見つかりませんでした" });
+      await writeYahooSubmitReport(req, {
+        ok: false,
+        message: "出品ボタン（確認する）が見つかりませんでした。" + dumpVisibleButtons(),
+      });
       return;
     }
+    // 「確認する」で確認ページへ画面遷移すると、この content script は
+    // 終了する。遷移先で処理を引き継げるよう、進行状態を保存してから押す。
+    try {
+      await chrome.storage.local.set({
+        [YAHOO_TASK_FLOW_KEY]: {
+          managerTaskId: req.managerTaskId,
+          autoSubmit: true,
+          productNo: req.productNo || null,
+          sourceItemId: req.sourceItemId || null,
+          flowAt: req.flowAt || Date.now(),
+          stage: "preview",
+          at: Date.now(),
+        },
+      });
+    } catch (e) { /* noop */ }
     FF.clickLikeUser(btn);
-    const deadline = Date.now() + 90 * 1000;
-    let confirmClicked = false;
+    // 遷移しないケース (その場で完了/エラー) だけここで拾う。
+    const deadline = Date.now() + 25 * 1000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 2000));
       const doneUrl = findYahooCompletionUrl();
       if (doneUrl) {
+        try { await chrome.storage.local.remove(YAHOO_TASK_FLOW_KEY); } catch (e) { /* noop */ }
         await writeYahooSubmitReport(req, { ok: true, listingUrl: doneUrl, message: "出品しました" });
         return;
       }
-      // 確認ページが挟まる場合は 1 回だけ「出品する」を押す。
-      if (!confirmClicked) {
-        const b2 = findYahooSubmitButton(btn);
-        if (b2) {
-          confirmClicked = true;
-          FF.clickLikeUser(b2);
-          continue;
-        }
-      }
       const err = findYahooFormError();
       if (err) {
+        try { await chrome.storage.local.remove(YAHOO_TASK_FLOW_KEY); } catch (e) { /* noop */ }
         await writeYahooSubmitReport(req, { ok: false, message: "出品できませんでした: " + err });
         return;
       }
     }
-    await writeYahooSubmitReport(req, {
+    if (findYahooProceedButton()) {
+      // 25 秒経ってもまだフォーム上にいる = クリックが効かなかった。
+      try { await chrome.storage.local.remove(YAHOO_TASK_FLOW_KEY); } catch (e) { /* noop */ }
+      await writeYahooSubmitReport(req, {
+        ok: false,
+        message: "確認するを押しましたが画面が遷移しませんでした",
+      });
+    }
+    // 遷移した場合はこのまま終了し、遷移先の再開ブロックが引き継ぐ。
+  }
+
+  // 確認ページ・完了ページへ遷移した後の再開処理。stage: "preview" の
+  // 間は最終ボタン (出品する) を探して 1 回だけ押し、stage を "confirm"
+  // に進める。完了を検知したらレポートを書いてフローを消す。
+  async function resumeYahooSubmitFlow() {
+    let flow = null;
+    try {
+      const fs = await chrome.storage.local.get(YAHOO_TASK_FLOW_KEY);
+      flow = fs[YAHOO_TASK_FLOW_KEY];
+    } catch (e) { /* noop */ }
+    if (!flow || !flow.autoSubmit || !flow.stage) return;
+    if (Date.now() - (flow.at || 0) > 10 * 60 * 1000) return;
+    const deadline = Date.now() + 90 * 1000;
+    let clicked = flow.stage === "confirm";
+    while (Date.now() < deadline) {
+      const doneUrl = findYahooCompletionUrl();
+      if (doneUrl) {
+        try { await chrome.storage.local.remove(YAHOO_TASK_FLOW_KEY); } catch (e) { /* noop */ }
+        await writeYahooSubmitReport(flow, { ok: true, listingUrl: doneUrl, message: "出品しました" });
+        return;
+      }
+      const err = findYahooFormError();
+      if (err) {
+        try { await chrome.storage.local.remove(YAHOO_TASK_FLOW_KEY); } catch (e) { /* noop */ }
+        await writeYahooSubmitReport(flow, { ok: false, message: "出品できませんでした: " + err });
+        return;
+      }
+      if (!clicked) {
+        const b = findYahooConfirmButton();
+        if (b) {
+          clicked = true;
+          flow.stage = "confirm";
+          flow.at = Date.now();
+          try { await chrome.storage.local.set({ [YAHOO_TASK_FLOW_KEY]: flow }); } catch (e) { /* noop */ }
+          FF.clickLikeUser(b);
+        }
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    try { await chrome.storage.local.remove(YAHOO_TASK_FLOW_KEY); } catch (e) { /* noop */ }
+    await writeYahooSubmitReport(flow, {
       ok: false,
-      message: "出品結果を確認できませんでした（タイムアウト）",
+      message:
+        "出品結果を確認できませんでした（確認ページでタイムアウト）。" + dumpVisibleButtons(),
     });
   }
 
@@ -2013,6 +2117,8 @@
         });
       }
     })();
+    // 確認ページ/完了ページへ遷移してきた場合は送信フローを再開する。
+    resumeYahooSubmitFlow();
     // カテゴリ選択ページから戻ってきたら、保留データと実際の選択を照合する。
     (async () => {
       for (let i = 0; i < 5; i++) {
