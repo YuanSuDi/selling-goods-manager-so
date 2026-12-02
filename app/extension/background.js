@@ -3246,8 +3246,12 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
   if (Number(String(setRes.startValue).replace(/[^\d]/g, "")) !== price) {
     throw new Error("価格への入力を確認できませんでした: " + setRes.startValue);
   }
-  // 送信: 実機の編集画面の主ボタンは「確認する」で、押すと
-  // 入力内容確認ページへ進み、そこで確定ボタンをもう一度押す。
+  // 送信: 実機 DOM (2026-12-02、ユーザーが DevTools で確認) —
+  // 編集画面の主ボタンは <input type="button" class="Button Button--proceed"
+  // value="確認する"> (type=submit ではない)。確認画面 (show/preview) の
+  // 確定は <input type="button" class="btnEditSubmit js-btnEditSubmit"
+  // value="ガイドラインに同意して 更新する">。完了画面 (config/submit) は
+  // 「以下の商品の更新が完了いたしました。」と表示する。
   const clickNamedButton = async (labels) => {
     return await chrome.scripting
       .executeScript({
@@ -3259,7 +3263,7 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
             return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
           };
           const btns = Array.from(
-            document.querySelectorAll('button, input[type="submit"], a')
+            document.querySelectorAll('button, input[type="submit"], input[type="button"], a')
           ).filter(visible);
           const hit = btns.find((b) => {
             const t = String(b.innerText || b.value || "").replace(/\s+/g, " ").trim();
@@ -3274,23 +3278,52 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
       .then((r) => (r[0] && r[0].result) || "")
       .catch(() => "");
   };
-  const firstClicked = await clickNamedButton(["確認する", "変更する", "出品する", "更新する", "変更を確認する"]);
-  if (!firstClicked) throw new Error("編集ページで送信ボタン (確認する等) が見つかりませんでした");
-  await waitForTabComplete(tabId, 45000).catch(() => {});
-  await remoteSleep(2000);
-  // 確認ページの確定ボタンを押す (完了表示があれば押さない)。
+  const clickConfirmSubmit = async () => {
+    return await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        func: () => {
+          const visible = (el) => {
+            const s = getComputedStyle(el);
+            return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+          };
+          const byClass = document.querySelector(".js-btnEditSubmit, .btnEditSubmit");
+          if (byClass && visible(byClass) && !byClass.disabled) {
+            byClass.click();
+            return String(byClass.value || byClass.innerText || "btnEditSubmit");
+          }
+          const btns = Array.from(
+            document.querySelectorAll('button, input[type="submit"], input[type="button"], a')
+          ).filter(visible);
+          const hit = btns.find((b) => {
+            const t = String(b.innerText || b.value || "").replace(/\s+/g, " ").trim();
+            return (
+              t === "更新する" || t === "変更する" || t === "出品する" ||
+              t === "変更を確定する" ||
+              (t.includes("ガイドラインに同意して") && /(更新する|変更する)/.test(t))
+            );
+          });
+          if (!hit || hit.disabled) return "";
+          const t = String(hit.innerText || hit.value || "").replace(/\s+/g, " ").trim();
+          hit.click();
+          return t;
+        },
+      })
+      .then((r) => (r[0] && r[0].result) || "")
+      .catch(() => "");
+  };
   const pageState = async () =>
     await chrome.scripting
       .executeScript({
         target: { tabId },
         func: () => {
-          const bodyText = String(document.body && document.body.innerText || "");
-          const done = /変更が完了|編集が完了|変更しました|完了しました/.test(bodyText);
+          const bodyText = String((document.body && document.body.innerText) || "");
+          const done = /更新が完了|変更が完了|編集が完了|完了いたしました|完了しました/.test(bodyText);
           const visible = (el) => {
             const s = getComputedStyle(el);
             return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
           };
-          const texts = Array.from(document.querySelectorAll('button, input[type="submit"], a'))
+          const texts = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], a'))
             .filter(visible)
             .map((b) => String(b.innerText || b.value || "").replace(/\s+/g, " ").trim())
             .filter(Boolean);
@@ -3299,22 +3332,27 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
       })
       .then((r) => (r[0] && r[0].result) || { done: false, texts: [] })
       .catch(() => ({ done: false, texts: [] }));
+  const firstClicked = await clickNamedButton(["確認する", "変更する", "出品する", "更新する", "変更を確認する"]);
+  if (!firstClicked) throw new Error("編集ページで送信ボタン (確認する等) が見つかりませんでした");
+  await waitForTabComplete(tabId, 45000).catch(() => {});
+  await remoteSleep(2000);
   let st = await pageState();
   if (!st.done) {
-    const second = await clickNamedButton(["変更する", "出品する", "更新する", "変更を確定する", "上記の内容で変更する"]);
+    const second = await clickConfirmSubmit();
     if (second) {
       await waitForTabComplete(tabId, 45000).catch(() => {});
-      await remoteSleep(2000);
-      st = await pageState();
+      await remoteSleep(1500);
+      for (let i = 0; i < 10; i++) {
+        st = await pageState();
+        if (st.done) break;
+        await remoteSleep(1500);
+      }
     }
-  }
-  if (!st.done) {
-    // 完了表示が無くても価格検証で成否を判定する。ただし確認ページに
-    // 取り残されている場合は検証が旧価格を拾うので、状況を添える。
-    st = await pageState();
   }
   // 検証: 商品ページの現在価格 (入札 0 件なら開始価格) が新価格と一致。
   // JSON-LD で読めなければ編集ページの価格欄の値で確かめる。
+  // 完了表示が確認できていて価格が読み取れない場合は「更新完了の
+  // 検出」をもって成功とする (別の価格が読めた場合だけ失敗にする)。
   await chrome.tabs.update(tabId, { url: task.itemUrl, active: true });
   await waitForTabComplete(tabId, 45000);
   await remoteSleep(2000);
@@ -3355,10 +3393,10 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
       actual = price;
     }
   }
-  if (actual !== price) {
+  if (actual !== price && !(st.done && actual == null)) {
     throw new Error(
-      "改价後の価格を確認できませんでした (商品ページ: " + actual + " / 確認ページ残留の可能性: " +
-        (st.done ? "なし" : "あり") + ")"
+      "改价後の価格を確認できませんでした (商品ページ: " + actual + " / 完了表示: " +
+        (st.done ? "あり" : "なし") + ")"
     );
   }
   await postResult(true, "价格已改成 ¥" + price.toLocaleString("ja-JP"));
