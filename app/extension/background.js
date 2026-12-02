@@ -2972,32 +2972,53 @@ async function readDescriptionTexts(tabId) {
         // 現在価格も一緒に拾う (読めなければ null)。
         let price = null;
         try {
+          // readers/mercari.js (コピーの実績経路) と同じ採点方式で商品
+          // オブジェクトを選ぶ。price は数値とは限らず文字列のことが
+          // あるため、数値必須にすると候補がゼロになる (実障害)。
           const nd = document.getElementById("__NEXT_DATA__");
           diag.nd = !!nd;
           if (nd && nd.textContent) {
             const json = JSON.parse(nd.textContent);
-            const idm = location.pathname.match(/\/item\/(m\d+)/);
+            const idm = location.pathname.match(/\/item\/([A-Za-z0-9]+)/);
             const wantId = idm && idm[1];
-            const cands = [];
-            let nodes = 0;
+            let best = null;
+            let bestScore = -1;
+            let candCount = 0;
+            const seen = new Set();
             const walk = (node, depth) => {
-              if (!node || typeof node !== "object" || depth > 12 || nodes > 6000) return;
-              nodes += 1;
-              if (
-                !Array.isArray(node) &&
-                typeof node.price === "number" && node.price > 0 &&
-                typeof node.name === "string" && node.id != null
-              ) {
-                cands.push({ id: String(node.id), price: node.price });
+              if (!node || typeof node !== "object" || depth > 14 || seen.has(node)) return;
+              seen.add(node);
+              if (!Array.isArray(node)) {
+                let score = 0;
+                if (wantId && node.id != null && String(node.id) === wantId) score += 100;
+                if (typeof node.name === "string" && node.name.trim()) score += 2;
+                if (typeof node.price === "number" && node.price > 0) score += 2;
+                else if (typeof node.price === "string" && /\d/.test(node.price)) score += 2;
+                if (typeof node.description === "string" && node.description) score += 1;
+                if (Array.isArray(node.photos) && node.photos.length) score += 2;
+                if (Array.isArray(node.thumbnails) && node.thumbnails.length) score += 1;
+                if (score >= 5) {
+                  candCount += 1;
+                  if (score > bestScore) {
+                    best = node;
+                    bestScore = score;
+                  }
+                }
               }
-              for (const k of Object.keys(node)) walk(node[k], depth + 1);
+              Object.values(node).forEach((v) => walk(v, depth + 1));
             };
             walk(json, 0);
-            diag.cands = cands.length;
-            const mine = cands.find((c) => c.id === wantId);
-            if (mine) price = mine.price;
-            else if (cands.length === 1) price = cands[0].price;
-            if (price != null) diag.price = "nextdata";
+            diag.cands = candCount;
+            if (best && best.price != null) {
+              const n =
+                typeof best.price === "number"
+                  ? best.price
+                  : Number(String(best.price).replace(/[^\d]/g, ""));
+              if (Number.isFinite(n) && n > 0) {
+                price = n;
+                diag.price = "nextdata";
+              }
+            }
           }
         } catch (e) {}
         if (price == null) {
@@ -3026,6 +3047,16 @@ async function readDescriptionTexts(tabId) {
             if (price != null) diag.price = "testid";
           }
           if (price == null) {
+            // readers/mercari.js の DOM 経路と同じクラス名探索。
+            const cEl = document.querySelector(
+              '[class*="itemPrice"], [class*="Price"]'
+            );
+            if (cEl) {
+              price = parseAmt(cEl.textContent);
+              if (price != null) diag.price = "domclass";
+            }
+          }
+          if (price == null) {
             const els = Array.from(
               document.querySelectorAll("dt, th, span, div, p, li")
             );
@@ -3048,9 +3079,12 @@ async function readDescriptionTexts(tabId) {
               document.querySelectorAll("span, p, div, strong")
             );
             const hit = leaves.find(
-              (el) =>
-                el.children.length === 0 &&
-                /^¥[\d,]+$/.test(String(el.textContent || "").trim())
+              (el) => {
+                if (el.children.length !== 0) return false;
+                const t = String(el.textContent || "").trim();
+                // 「¥8,200」単体、または「¥8,200（税込）…」と連結した表示。
+                return /^¥[\d,]+$/.test(t) || (/^¥[\d,]+/.test(t) && t.length <= 16);
+              }
             );
             if (hit) {
               price = parseAmt(hit.textContent);
