@@ -1,6 +1,6 @@
 <script setup>
   import { ref, reactive, watch } from 'vue';
-  import { mgrInfoFlag, mgrInfo, nodes, renameNode, deleteNodeById, saveExtDeployPaths } from '../store';
+  import { mgrInfoFlag, mgrInfo, nodes, renameNode, deleteNodeById, saveExtDeployPaths, nodeOnline } from '../store';
 
   const extPathsText = ref('');
   const syncExtDraft = () => {
@@ -56,7 +56,7 @@
     <p class="mgr-note" style="margin: 0 0 8px;">各 Chrome プロファイルが1つのノードです。名前はここでのみ登録します（重複不可）。名前を付けたノードは、そのノード宛のタスクだけを受け取ります。</p>
     <div v-for="n in nodes" :key="n._id" class="node-row">
       <a-input v-model:value="nodeDrafts[n._id]" :placeholder="'無名（' + String(n._id).slice(0, 6) + '）'" style="flex: 1" />
-      <span class="node-seen">最終確認：{{ fmtSeen(n.last_seen) }}</span>
+      <span class="node-seen"><i class="seen-dot" :class="{ off: !nodeOnline(n) }"></i>{{ nodeOnline(n) ? '在线' : '离线' }} · 最終確認：{{ fmtSeen(n.lastSeenAt) }}</span>
       <a-button size="small" @click="renameNode(n._id, nodeDrafts[n._id])">保存</a-button>
       <a-button size="small" danger @click="delNodeTarget = n._id">削除</a-button>
     </div>
@@ -93,5 +93,16 @@
   color: #8a919c;
   font-size: 12px;
   white-space: nowrap;
+}
+.seen-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22c55e;
+  margin-right: 5px;
+}
+.seen-dot.off {
+  background: #dc2626;
 }
 </style>

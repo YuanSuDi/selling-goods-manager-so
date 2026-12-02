@@ -112,6 +112,27 @@ ipc.on('inventory_meta', (e, meta) => {
 ipc.send('get_inventory_meta')
 export const refreshMeta = () => ipc.send('get_inventory_meta')
 
+// ---- 节点在线状态 (心跳) ----
+// 扩展约每分钟轮询一次管理器, 每次都更新节点的 lastSeenAt。超过
+// 150 秒没心跳视为离线 (那个 Chrome 关了或扩展进程停了, 任务没人
+// 领取)。nowTick 每 20 秒跳一次并顺带刷新 meta, 让顶栏和連携情報
+// 里的在线指示保持新鲜 (2026-12-02 用户要求: 要能一眼看出心跳死活)。
+export const nowTick = ref(Date.now())
+setInterval(() => { nowTick.value = Date.now(); refreshMeta() }, 20000)
+export const nodeOnline = (n) => {
+  void nowTick.value
+  if (!n || !n.lastSeenAt) return false
+  return nowTick.value - new Date(n.lastSeenAt).getTime() <= 150 * 1000
+}
+export const nodeAgoText = (n) => {
+  if (!n || !n.lastSeenAt) return '从未连接'
+  const s = Math.max(0, Math.floor((nowTick.value - new Date(n.lastSeenAt).getTime()) / 1000))
+  if (s < 90) return '刚刚'
+  if (s < 3600) return Math.floor(s / 60) + ' 分钟前'
+  if (s < 86400) return Math.floor(s / 3600) + ' 小时前'
+  return Math.floor(s / 86400) + ' 天前'
+}
+
 export const defaultCondition = computed(
   () => conditions.value.find((c) => c.isDefault) || conditions.value[0] || null
 )
@@ -225,7 +246,8 @@ ipc.on('so_copy_listing_result', (e, result) => {
     showSuccess(
       '已创建 ' + (result.created || 0) + ' 个复制上架任务' +
       (result.skipped && result.skipped.length ? '。跳过: ' + result.skipped.join('; ') : '') +
-      '。各浏览器会依次执行。'
+      '。各浏览器会依次执行。' +
+      (result.warning ? ' ' + result.warning : '')
     )
   } else {
     showError((result && result.error) || '复制任务创建失败')
@@ -238,7 +260,8 @@ ipc.on('so_multi_list_result', (e, result) => {
     showSuccess(
       '已创建 ' + (result.created || 0) + ' 个上架任务' +
       (result.skipped && result.skipped.length ? '。跳过: ' + result.skipped.join('; ') : '') +
-      '。各浏览器会依次执行。'
+      '。各浏览器会依次执行。' +
+      (result.warning ? ' ' + result.warning : '')
     )
   } else {
     showError((result && result.error) || '上架任务创建失败')

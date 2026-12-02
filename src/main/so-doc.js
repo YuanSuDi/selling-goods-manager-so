@@ -920,6 +920,27 @@ function registerSoIpc(ctx, soDoc) {
   // 建一条记录 + 一个 relist 任务 (复制该平台已有在售出品的内容)。
   // 任务不走 createRelistTaskForRecord 的同编号去重 —— 多账号同商品
   // 同平台并行正是这个功能的本意; 只防同一记录重复建任务。
+  // 任务建好后, 若目标节点当前离线 (超过 150 秒没心跳), 在结果里
+  // 附一句警告, 免得任务无声地一直等 (2026-12-02 用户要求)。
+  async function offlineNodeNote(nodeIds) {
+    try {
+      const all = await ctx.inventory.listNodes()
+      const byId = new Map(all.map((n) => [n._id, n]))
+      const off = []
+      for (const id of new Set(nodeIds || [])) {
+        const n = byId.get(id)
+        const seen = n && n.lastSeenAt ? new Date(n.lastSeenAt).getTime() : 0
+        if (!seen || Date.now() - seen > 150 * 1000) {
+          off.push((n && n.name) || String(id).slice(0, 6))
+        }
+      }
+      if (!off.length) return ''
+      return '注意: 节点「' + off.join('」「') + '」当前离线, 任务会等它上线后才执行 (请确认那个 Chrome 开着、扩展在运行)。'
+    } catch (e) {
+      return ''
+    }
+  }
+
   ipcMain.on('so_multi_list', async (e, data) => {
     const reply = (p) => e.sender.send('so_multi_list_result', p)
     try {
@@ -932,6 +953,7 @@ function registerSoIpc(ctx, soDoc) {
       const groupRecords = await ctx.inventory.listListings(code)
       let created = 0
       const skipped = []
+      const usedNodes = []
       for (const t of targets) {
         const platform = t && t.platform === 'yahoo' ? 'yahoo' : 'mercari'
         const nodeId = String((t && t.node_id) || '')
@@ -980,11 +1002,12 @@ function registerSoIpc(ctx, soDoc) {
           node_id: nodeId,
         })
         created += 1
+        usedNodes.push(nodeId)
       }
       ctx.sendTaskList()
       if (ctx.sendInventoryMeta) ctx.sendInventoryMeta()
       soDoc.sendState()
-      reply({ ok: true, created, skipped })
+      reply({ ok: true, created, skipped, warning: await offlineNodeNote(usedNodes) })
     } catch (err) {
       reply({ ok: false, error: String((err && err.message) || err) })
     }
@@ -1044,7 +1067,7 @@ function registerSoIpc(ctx, soDoc) {
       ctx.sendTaskList()
       if (ctx.sendInventoryMeta) ctx.sendInventoryMeta()
       soDoc.sendState()
-      reply({ ok: true, created, skipped })
+      reply({ ok: true, created, skipped, warning: await offlineNodeNote(nodeIds) })
     } catch (err) {
       reply({ ok: false, error: String((err && err.message) || err) })
     }

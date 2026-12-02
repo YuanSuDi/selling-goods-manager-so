@@ -9,6 +9,7 @@
     successFlg, successMsg, activeTaskCount, openTaskModal, showManagerInfo,
     soPendingCount, healthIssueCount, soState, soSweepNow, fmtLocal,
     updaterState, checkForUpdates, quitAndInstallUpdate,
+    nodes, nodeOnline, nodeAgoText,
   } from '../store';
   import SoRecords from './SoRecords.vue';
   import SoBind from './SoBind.vue';
@@ -90,6 +91,13 @@
         </a-button>
       </div>
     </header>
+    <div v-if="nodes.length" class="node-status-bar">
+      <span class="nsb-label">浏览器节点:</span>
+      <span v-for="n in nodes" :key="n._id" class="nsb-chip" :class="{ off: !nodeOnline(n) }">
+        <i class="nsb-dot"></i>{{ n.name || ('无名 ' + String(n._id).slice(0, 6)) }}
+        · {{ nodeOnline(n) ? '在线' : '离线 (' + nodeAgoText(n) + '没心跳)' }}
+      </span>
+    </div>
 
     <div class="page-body">
       <a-alert
@@ -189,6 +197,43 @@
 .page-title-icon {
   font-size: 24px;
   color: #2e6be6;
+}
+.node-status-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 6px 24px;
+  background: #fff;
+  border-bottom: 1px solid #e8eaed;
+  font-size: 12px;
+  color: #374151;
+
+  .nsb-label {
+    color: #8a919c;
+  }
+
+  .nsb-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+
+    .nsb-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      display: inline-block;
+    }
+
+    &.off {
+      color: #dc2626;
+
+      .nsb-dot {
+        background: #dc2626;
+      }
+    }
+  }
 }
 .page-body {
   padding: 16px 24px 24px;
