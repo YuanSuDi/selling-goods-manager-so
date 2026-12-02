@@ -969,6 +969,9 @@ function registerSoIpc(ctx, soDoc) {
           type: 'relist',
           itemUrl: record.listing_url || source.listing_url,
           autoSubmit: true,
+          // 他アカウントへの出品はコピー経路 (Yahoo のシステム再出品は
+          // 元アカウントの終了オークション操作なので流用できない)。
+          copyMode: true,
           trigger: 'so-multi-list',
           condition_id: condId,
           listing_id: record._id,

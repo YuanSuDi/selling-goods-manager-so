@@ -179,6 +179,9 @@ function createManagerServer(options) {
               .filter((i) => i.listingId && i.url)
           : [],
       autoSubmit: !!body.autoSubmit,
+      // 別アカウントへのコピー出品タスク (上架到其他账号)。Yahoo では
+      // システムの再出品ではなくコピー経路で実行するための印。
+      copyMode: !!body.copyMode,
       status: "pending",
       result: null,
       createdAt: new Date().toISOString(),

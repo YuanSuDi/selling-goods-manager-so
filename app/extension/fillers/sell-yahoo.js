@@ -559,9 +559,12 @@
   // v0.12.33 で radio 自身の native click を本命にしたが実機で未選択
   // だったため、v0.12.34（ローカル検証版）では複数手段を順に試し、
   // 各手段の成否と radio の属性を診断文字列として返す。
-  async function selectShipMethod(method) {
+  async function selectShipMethod(method, opts) {
     const norm = (s) =>
       String(s || "").replace(/[\s　]/g, "").replace(/（EAZY）|\(EAZY\)/gi, "");
+    // prefer: "card"（おてがる）/ "other"（通常配送）/ null（従来順）。
+    // 同名でも別サービス（例: ゆうパック）を取り違えないために使う。
+    const prefer = opts && opts.prefer ? opts.prefer : null;
     // 「おてがる配送ゆうパケット」のような接頭辞付きで渡ってきても
     // カード名（接頭辞なし）に一致させる（読み取り側でも正規化するが二重化）。
     const target = norm(method).replace(/^おてがる配送/, "");
@@ -649,15 +652,37 @@
       const labels = Array.from(
         document.querySelectorAll("label.js-ship-label, label.OfficialDelivery__item")
       ).filter((el) => FF.isVisible(el));
-      for (const label of labels) {
-        const titles = Array.from(
-          label.querySelectorAll(".OfficialDelivery__itemTitle")
-        ).map((el) => norm(el.textContent || ""));
+      const titleOf = (label) =>
+        Array.from(label.querySelectorAll(".OfficialDelivery__itemTitle")).map(
+          (el) => norm(el.textContent || "")
+        );
+      // 宅急便カードのタイトルは「宅急便60〜160サイズ」のように
+      // サイズ接尾辞付きになる（会員フォームと同じ問題、実測
+      // 2026-11-26）。完全一致のカードを先に、無ければサイズ接尾辞
+      // のみのタイトルも一致として後ろに並べる。
+      const sizeSuffixHit = (titles) =>
+        titles.some(
+          (t) =>
+            t.startsWith(target) &&
+            /^\d+〜\d+サイズ$/.test(t.slice(target.length))
+        );
+      const orderedLabels = [
+        ...labels.filter((l) => titleOf(l).includes(target)),
+        ...labels.filter(
+          (l) => !titleOf(l).includes(target) && sizeSuffixHit(titleOf(l))
+        ),
+      ];
+      if (!orderedLabels.length) {
+        diag.strat.push(
+          "labels:" + labels.flatMap((l) => titleOf(l)).join("/")
+        );
+      }
+      for (const label of orderedLabels) {
+        const titles = titleOf(label);
         if (!titles.length) continue;
-        if (!titles.includes(target) && titles[0] !== target) continue;
         const radio = label.querySelector('input[type="radio"]');
         if (!radio) continue;
-        diag.tier = "label";
+        diag.tier = titles.includes(target) ? "label" : "label-size";
         diag.radio =
           "name=" + (radio.name || "-") + " id=" + (radio.id || "-") +
           " value=" + (radio.value || "-") +
@@ -748,19 +773,162 @@
       diag.strat.push("expand:" + (ok ? "ok" : "empty"));
       return !!ok;
     };
-    let dRadio = findByDeliveryName();
-    if (dRadio && !FF.isVisible(dRadio)) {
+    // 会員フォームルート（実 DOM 2026-11-26、ユーザーが DevTools で提示）:
+    // おてがる配送は radio ではなく checkbox のカード:
+    // <label class="OfficialDelivery__item js-deliveryItemForm"> の中に
+    // <input type="checkbox" id="ship_delivery_N" value="yes"
+    //  class="OfficialDelivery__checkBox js-ListingSwitchItem"
+    //  data-deliveryid="114"> と .OfficialDelivery__itemTitle。
+    // フォーム既定で宅急便（EAZY）がチェック済みのため、対象を入れて
+    // から他のチェックを全部外し、「対象だけチェック済み」を検証する。
+    // その他の配送方法は #other_ship_method_area の
+    // <input type="checkbox" id="shipping_other_check1"> を先にチェック
+    // すると <select name="shipmethod"> が有効化される構造。
+    // checkbox が 1 つも無いフォーム（非会員）では null を返し、
+    // 従来の radio ルートに委ねる。
+    const memberRoute = async () => {
+      const cardOf = (box) => box.closest("label") || box.parentElement;
+      const officialBoxes = Array.from(
+        document.querySelectorAll("label.OfficialDelivery__item")
+      )
+        .filter((el) => FF.isVisible(el))
+        .map((label) => ({
+          label,
+          box: label.querySelector('input[type="checkbox"]'),
+          titles: Array.from(
+            label.querySelectorAll(".OfficialDelivery__itemTitle")
+          ).map((el) => norm(el.textContent || "")),
+        }))
+        .filter((c) => c.box);
+      if (!officialBoxes.length) return null;
+      const otherArea = document.querySelector("#other_ship_method_area");
+      const otherBoxes = otherArea
+        ? Array.from(otherArea.querySelectorAll('input[type="checkbox"]'))
+        : [];
+      const areaBoxes = [
+        ...officialBoxes.map((c) => c.box),
+        ...otherBoxes,
+      ];
+      const toggleBox = async (box, want) => {
+        if (box.disabled || box.checked === want) return box.checked === want;
+        try { box.click(); } catch (e) { /* noop */ }
+        // checked は React の再描画で遅れて変わることがある。即断して
+        // label を押すと二度押しで戻ってしまうため、待ってから再判定。
+        await new Promise((r) => setTimeout(r, 600));
+        if (box.checked !== want) {
+          const l = cardOf(box);
+          if (l) { try { l.click(); } catch (e) { /* noop */ } }
+          await new Promise((r) => setTimeout(r, 600));
+        }
+        return box.checked === want;
+      };
+      const uncheckOthers = async (keep) => {
+        for (const b of areaBoxes) {
+          if (b === keep || b.disabled || !b.checked) continue;
+          await toggleBox(b, false);
+          diag.strat.push("uncheck:" + (b.id || "?") + (b.checked ? ":still" : ":off"));
+        }
+      };
+      const othersCleared = (keep) =>
+        areaBoxes.every((b) => b === keep || b.disabled || !b.checked);
+
+      const hit = officialBoxes.find((c) => c.titles.includes(target));
+      if (hit) {
+        diag.tier = "member-card";
+        diag.radio =
+          "name=" + (hit.box.name || "-") + " id=" + (hit.box.id || "-") +
+          " deliveryid=" + (hit.box.getAttribute("data-deliveryid") || "-");
+        if (!(await toggleBox(hit.box, true))) return false;
+        await uncheckOthers(hit.box);
+        await new Promise((r) => setTimeout(r, 400));
+        return hit.box.checked && othersCleared(hit.box);
+      }
+      // その他（CheckExpand + select）ルート
+      const block = (await ensurePlainBlock(otherArea, 0)) || otherArea;
+      const otherCheck = block
+        ? block.querySelector('input[type="checkbox"]')
+        : null;
+      const otherSel = block ? block.querySelector('select[name="shipmethod"]') : null;
+      if (otherCheck && otherSel) {
+        diag.tier = "member-other";
+        if (!(await toggleBox(otherCheck, true))) return false;
+        const enabled = await FF.waitFor(
+          () => (!otherSel.disabled ? true : null),
+          3000,
+          200
+        ).catch(() => null);
+        if (!enabled) { diag.strat.push("other:still-disabled"); return false; }
+        if (!FF.trySelectByText(otherSel, [method, target])) {
+          diag.strat.push("other:select-fail");
+          return false;
+        }
+        await uncheckOthers(otherCheck);
+        await new Promise((r) => setTimeout(r, 400));
+        const selOpt =
+          otherSel.selectedIndex >= 0
+            ? otherSel.options[otherSel.selectedIndex]
+            : null;
+        return (
+          otherCheck.checked &&
+          !!selOpt &&
+          norm(selOpt.textContent || "") === target &&
+          othersCleared(otherCheck)
+        );
+      }
+      diag.tier = "member-none";
+      return false;
+    };
+    const memberResult = await memberRoute();
+    if (memberResult !== null) return done(memberResult);
+
+    const tryDeliveryName = async () => {
+      let r = findByDeliveryName();
+      if (r && !FF.isVisible(r)) {
+        await ensureOtherExpanded();
+        r = findByDeliveryName();
+      }
+      if (r) {
+        diag.tier = "dname";
+        setRadioDiag(r);
+        if (await clickRadioHuman(r)) return true;
+      }
+      return false;
+    };
+    // 「その他」内の radio を行テキストで探す（data-deliveryname が
+    // 無いバリアント用）。おてがるカードは対象に含めない。
+    const tryOtherScoped = async () => {
       await ensureOtherExpanded();
-      dRadio = findByDeliveryName();
+      const scope =
+        document.querySelector("#other_ship_method_area") ||
+        document.querySelector("dl.js-expand-body");
+      if (!scope) return false;
+      for (const r of scope.querySelectorAll('input[type="radio"]')) {
+        const row = r.closest("label") || r.parentElement;
+        if (norm(row ? row.textContent || "" : "") === target) {
+          diag.tier = "other-scoped";
+          setRadioDiag(r);
+          if (await clickRadioHuman(r)) return true;
+        }
+      }
+      return false;
+    };
+
+    if (prefer === "other") {
+      // 元データが通常配送: 同名のおてがるカードは別サービスなので
+      // 絶対に選ばない。見つからなければ正直に失敗を返す。
+      if (await tryDeliveryName()) return done(true);
+      if (await tryOtherScoped()) return done(true);
+      return done(false);
     }
-    if (dRadio) {
-      diag.tier = "dname";
-      setRadioDiag(dRadio);
-      if (await clickRadioHuman(dRadio)) return done(true);
-    }
-    const labelResult = await labelRoute();
-    if (labelResult !== null) return done(labelResult);
-    if (!dRadio) {
+    if (prefer === "card") {
+      const lr = await labelRoute();
+      if (lr !== null) return done(lr);
+      // カードが無ければ候補プールへ（その他は展開しないので、
+      // プールに通常配送の行は入らない）。
+    } else {
+      if (await tryDeliveryName()) return done(true);
+      const labelResult = await labelRoute();
+      if (labelResult !== null) return done(labelResult);
       await ensureOtherExpanded();
       const r2 = findByDeliveryName();
       if (r2) {
@@ -867,6 +1035,294 @@
       }
     }
     return done(false);
+  }
+
+  // 会員フォームのおてがるカード（checkbox）一覧を返す。
+  function collectMemberCards() {
+    const norm = (s) =>
+      String(s || "").replace(/[\s　]/g, "").replace(/（EAZY）|\(EAZY\)/gi, "");
+    return Array.from(document.querySelectorAll("label.OfficialDelivery__item"))
+      .filter((el) => FF.isVisible(el))
+      .map((label) => ({
+        label,
+        box: label.querySelector('input[type="checkbox"]'),
+        titles: Array.from(
+          label.querySelectorAll(".OfficialDelivery__itemTitle")
+        ).map((el) => norm(el.textContent || "")),
+      }))
+      .filter((c) => c.box);
+  }
+
+  // おてがるカードを方法名で探す。完全一致が基本。宅急便だけは
+  // 「宅急便60〜160サイズ」のようにサイズ接尾辞付きのタイトルで
+  // カードが分かれている（実測 2026-11-26）ため、名称＋サイズ接尾辞
+  // のみのタイトルも一致とみなす（有効なカードを優先）。
+  function findOfficialCard(cards, name) {
+    const norm = (s) =>
+      String(s || "").replace(/[\s　]/g, "").replace(/（EAZY）|\(EAZY\)/gi, "");
+    const t = norm(name);
+    const exact = cards.find((c) => c.titles.includes(t));
+    if (exact) return exact;
+    return (
+      cards.find(
+        (c) =>
+          !c.box.disabled &&
+          c.titles.some(
+            (title) =>
+              title.startsWith(t) && /^\d+〜\d+サイズ$/.test(title.slice(t.length))
+          )
+      ) || null
+    );
+  }
+
+  // 「その他の配送方法」の i 番目の「見えている」ブロックを返す。
+  // 実測 2026-11-26（ユーザーのコンソール実行で判明）: ブロックは
+  // 最初から 10 個（shipping_other_check1..10）DOM にあるが非表示で、
+  // 「追加する」(<span id="auc_add_shipform">) が次の 1 個を表示する。
+  // 非表示ブロックは操作対象にしない（隠れたままでは有効化されない）。
+  async function ensurePlainBlock(otherArea, i) {
+    if (!otherArea) return null;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const visibleBlocks = () =>
+      Array.from(otherArea.querySelectorAll("li.CheckExpand__item")).filter(
+        (li) => li.getClientRects().length > 0
+      );
+    let block = visibleBlocks()[i];
+    if (block) return block;
+    const addBtn =
+      document.getElementById("auc_add_shipform") ||
+      Array.from(
+        otherArea.querySelectorAll("button, a, input[type='button'], div, span")
+      )
+        .filter((el) => {
+          const t = (el.textContent || el.value || "").replace(/\s+/g, "");
+          return t === "追加する";
+        })
+        .sort(
+          (a, b) =>
+            a.querySelectorAll("*").length - b.querySelectorAll("*").length
+        )[0];
+    if (!addBtn) return null;
+    try { addBtn.click(); } catch (e) { /* noop */ }
+    for (let w = 0; w < 8 && !block; w++) {
+      await sleep(500);
+      block = visibleBlocks()[i];
+    }
+    if (!block) {
+      FF.clickLikeUser(addBtn);
+      for (let w = 0; w < 8 && !block; w++) {
+        await sleep(500);
+        block = visibleBlocks()[i];
+      }
+    }
+    return block || null;
+  }
+
+  // 現在のフォームの配送方法の状態が、コピー元の list と一致するか。
+  // カテゴリ選択ページへの遷移・復帰でチェック状態が消えることがある
+  // ため（実測 2026-11-26）、復帰後の照合に使う。
+  function verifyShipState(list) {
+    const norm = (s) =>
+      String(s || "").replace(/[\s　]/g, "").replace(/（EAZY）|\(EAZY\)/gi, "");
+    const cards = collectMemberCards();
+    const otherArea = document.querySelector("#other_ship_method_area");
+    if (cards.length) {
+      const keep = new Set();
+      for (const m of list) {
+        if (!m.official) continue;
+        const card = findOfficialCard(cards, m.name);
+        if (!card || !card.box.checked) return false;
+        keep.add(card.box);
+      }
+      const plainList = list.filter((m) => !m.official);
+      const blocks = otherArea
+        ? Array.from(otherArea.querySelectorAll("li.CheckExpand__item"))
+        : [];
+      for (let i = 0; i < plainList.length; i++) {
+        const block = blocks[i];
+        const check = block ? block.querySelector('input[type="checkbox"]') : null;
+        const sel = block ? block.querySelector('select[name="shipmethod"]') : null;
+        if (!check || !check.checked || !sel || sel.selectedIndex < 0) return false;
+        if (
+          !norm(sel.options[sel.selectedIndex].textContent || "").includes(
+            norm(plainList[i].name)
+          )
+        ) {
+          return false;
+        }
+        keep.add(check);
+      }
+      const areaBoxes = [
+        ...cards.map((c) => c.box),
+        ...(otherArea
+          ? Array.from(otherArea.querySelectorAll('input[type="checkbox"]'))
+          : []),
+      ];
+      return areaBoxes.every((b) => keep.has(b) || b.disabled || !b.checked);
+    }
+    // radio フォーム: 先頭の方法の radio がチェック済みか。
+    // official フラグがある場合は、同名でも別サービス（おてがる
+    // カード vs その他 radio）を取り違えないよう片方だけを見る。
+    const target = norm(list[0].name);
+    const official = list[0].official;
+    if (official !== true) {
+      const byName = Array.from(
+        document.querySelectorAll('input[type="radio"][name="shipmethod_dummy"]')
+      ).find((r) => norm(r.getAttribute("data-deliveryname") || "") === target);
+      if (byName) return byName.checked;
+      if (official === false) {
+        const scope = document.querySelector("#other_ship_method_area");
+        if (scope) {
+          for (const r of scope.querySelectorAll('input[type="radio"]')) {
+            const row = r.closest("label") || r.parentElement;
+            if (norm(row ? row.textContent || "" : "") === target) return r.checked;
+          }
+        }
+        return false;
+      }
+    }
+    for (const label of document.querySelectorAll(
+      "label.js-ship-label, label.OfficialDelivery__item"
+    )) {
+      const titles = Array.from(
+        label.querySelectorAll(".OfficialDelivery__itemTitle")
+      ).map((el) => norm(el.textContent || ""));
+      if (titles.includes(target)) {
+        const radio = label.querySelector('input[type="radio"]');
+        return !!(radio && radio.checked);
+      }
+    }
+    return false;
+  }
+
+  // 複数の配送方法（コピー元「配送方法の詳細」の一覧）をフォームへ反映する。
+  // list は [{ name: 接頭辞なし名称, official: bool }]。
+  // 会員フォーム（checkbox）: おてがるカードは全部チェック、その他
+  // select はブロックを「追加する」で増やしながら全部入れ、対象外の
+  // チェックを外し、最終状態がコピー元と一致するか検証する。
+  // 非会員フォーム（radio）: 単一選択しかできないため先頭だけ従来経路で
+  // 入れ、残りは note で知らせる。
+  async function selectShipMethods(list) {
+    const norm = (s) =>
+      String(s || "").replace(/[\s　]/g, "").replace(/（EAZY）|\(EAZY\)/gi, "");
+    if (!collectMemberCards().length) {
+      const first = list[0];
+      const r = await selectShipMethod(first.name, {
+        prefer:
+          first.official === true
+            ? "card"
+            : first.official === false
+              ? "other"
+              : null,
+      });
+      const rest = list
+        .slice(1)
+        .map((m) => (m.official ? "おてがる配送" : "") + m.name);
+      return {
+        ok: r.ok,
+        diag: r.diag,
+        note: r.ok
+          ? first.name +
+            (rest.length
+              ? "（他" + rest.length + "件は単一選択のため未反映：" + rest.join("、") + "）"
+              : "")
+          : "自動選択できませんでした（候補：" + first.name + "） " + r.diag,
+      };
+    }
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const otherArea = document.querySelector("#other_ship_method_area");
+    const toggleBox = async (box, want) => {
+      if (box.disabled || box.checked === want) return box.checked === want;
+      try { box.click(); } catch (e) { /* noop */ }
+      await sleep(600);
+      if (box.checked !== want) {
+        const l = box.closest("label");
+        if (l) { try { l.click(); } catch (e) { /* noop */ } }
+        await sleep(600);
+      }
+      return box.checked === want;
+    };
+    const keep = new Set();
+    const applied = [];
+    const missed = [];
+    const cards = collectMemberCards();
+    for (const m of list) {
+      if (!m.official) continue;
+      const card = findOfficialCard(cards, m.name);
+      if (card && (await toggleBox(card.box, true))) {
+        keep.add(card.box);
+        applied.push("おてがる配送" + m.name);
+      } else {
+        missed.push(
+          "おてがる配送" + m.name +
+          "（カード候補：" +
+          cards.flatMap((c) => c.titles).join("/") +
+          "）"
+        );
+      }
+    }
+    const plainList = list.filter((m) => !m.official);
+    // 非表示の予備ブロック（10 個常駐）を数えないよう、見えている
+    // ブロックだけを対象にする。
+    const plainBlocks = () =>
+      otherArea
+        ? Array.from(otherArea.querySelectorAll("li.CheckExpand__item")).filter(
+            (li) => li.getClientRects().length > 0
+          )
+        : [];
+    for (let i = 0; i < plainList.length; i++) {
+      const m = plainList[i];
+      const block = await ensurePlainBlock(otherArea, i);
+      const check = block ? block.querySelector('input[type="checkbox"]') : null;
+      const sel = block ? block.querySelector('select[name="shipmethod"]') : null;
+      if (!check || !sel) { missed.push(m.name); continue; }
+      if (!(await toggleBox(check, true))) { missed.push(m.name); continue; }
+      const enabled = await FF.waitFor(
+        () => (!sel.disabled ? true : null),
+        3000,
+        200
+      ).catch(() => null);
+      if (!enabled || !FF.trySelectByText(sel, [m.name])) {
+        missed.push(m.name);
+        continue;
+      }
+      keep.add(check);
+      applied.push(m.name);
+    }
+    const areaBoxes = [
+      ...cards.map((c) => c.box),
+      ...(otherArea
+        ? Array.from(otherArea.querySelectorAll('input[type="checkbox"]'))
+        : []),
+    ];
+    for (const b of areaBoxes) {
+      if (keep.has(b) || b.disabled || !b.checked) continue;
+      await toggleBox(b, false);
+    }
+    await sleep(400);
+    const verifyOk =
+      Array.from(keep).every((b) => b.checked) &&
+      areaBoxes.every((b) => keep.has(b) || b.disabled || !b.checked) &&
+      plainList.every((m, i) => {
+        const block = plainBlocks()[i];
+        const sel = block ? block.querySelector('select[name="shipmethod"]') : null;
+        if (!sel || sel.selectedIndex < 0) return false;
+        return norm(sel.options[sel.selectedIndex].textContent || "").includes(
+          norm(m.name)
+        );
+      });
+    const ok = missed.length === 0 && verifyOk;
+    return {
+      ok,
+      diag: "member-multi applied=" + applied.length + " missed=" + missed.length,
+      note: ok
+        ? applied.join("＋")
+        : "一部反映できませんでした（反映：" +
+          (applied.join("＋") || "なし") +
+          " / 未反映：" +
+          (missed.join("、") || "検証NG") +
+          "）",
+    };
   }
 
   // 編集欄に実際に入った説明テキストを読み戻す（入力検証用）。
@@ -1158,25 +1614,55 @@
     let shipHandled = false;
     if (
       data.source === "yahoo" &&
-      (data.shippingMethod || data.shippingBurden || data.shipFrom || data.shipDays)
+      (data.shippingMethod ||
+        (data.shippingMethods && data.shippingMethods.length) ||
+        data.shippingBurden ||
+        data.shipFrom ||
+        data.shipDays)
     ) {
-      if (data.shippingMethod) {
+      if (data.shippingMethod || (data.shippingMethods && data.shippingMethods.length)) {
         shipHandled = true;
-        const shipRes = await selectShipMethod(data.shippingMethod);
-        lines.push({
-          label: "配送方法",
-          status: shipRes.ok ? "ok" : "fail",
-          note: shipRes.ok
-            ? data.shippingMethod
-            : "自動選択できませんでした（候補： " + data.shippingMethod + "） " + shipRes.diag,
-        });
+        const list =
+          data.shippingMethods && data.shippingMethods.length
+            ? data.shippingMethods
+            : [{ name: data.shippingMethod, official: null }];
+        if (list.length > 1 || list[0].official != null) {
+          const shipRes = await selectShipMethods(list);
+          lines.push({
+            label: "配送方法",
+            status: shipRes.ok ? "ok" : "fail",
+            note: shipRes.note,
+          });
+        } else {
+          const shipRes = await selectShipMethod(data.shippingMethod);
+          lines.push({
+            label: "配送方法",
+            status: shipRes.ok ? "ok" : "fail",
+            note: shipRes.ok
+              ? data.shippingMethod
+              : "自動選択できませんでした（候補： " + data.shippingMethod + "） " + shipRes.diag,
+          });
+        }
       }
       if (data.shippingBurden) {
         shipHandled = true;
-        const radio = document.querySelector(
-          'input[type="radio"][name="shipping_dummy"][value="' + data.shippingBurden + '"]'
-        );
         let ok = false;
+        // 会員フォームでは送料負担が <select>（選択肢は出品者/落札者）。
+        // その select があれば先にそちらで合わせる。無ければ従来の
+        // radio（name="shipping_dummy"）ルート（非会員フォーム）。
+        const burdenText = data.shippingBurden === "seller" ? "出品者" : "落札者";
+        const burdenSel = Array.from(document.querySelectorAll("select")).find((s) => {
+          const texts = Array.from(s.options).map((o) => (o.textContent || "").trim());
+          return texts.includes("出品者") && texts.includes("落札者");
+        });
+        if (burdenSel) {
+          ok = FF.trySelectByText(burdenSel, [burdenText]);
+        }
+        const radio = ok
+          ? null
+          : document.querySelector(
+              'input[type="radio"][name="shipping_dummy"][value="' + data.shippingBurden + '"]'
+            );
         if (radio) {
           FF.clickLikeUser(radio.closest("label") || radio);
           if (!radio.checked) {
@@ -1223,6 +1709,33 @@
       });
     }
 
+    // 終了する日時: 日付だけ最遅を選ぶ。時刻（ClosingTime）は触らない
+    // （ユーザー指定 2026-11-26）。select[name="ClosingYMD"] はネイティブ
+    // select で、option の value は YYYY-MM-DD（文字列の最大 = 最遅日）。
+    {
+      const dateSel = document.querySelector('select[name="ClosingYMD"]');
+      let latest = null;
+      if (dateSel) {
+        for (const opt of Array.from(dateSel.options)) {
+          if (opt.value && (!latest || opt.value > latest.value)) latest = opt;
+        }
+      }
+      let ok = false;
+      if (dateSel && latest) {
+        if (dateSel.value !== latest.value) {
+          FF.trySelectByText(dateSel, [latest.textContent.trim()]);
+        }
+        ok = dateSel.value === latest.value;
+      }
+      lines.push({
+        label: "終了する日時",
+        status: ok ? "ok" : "manual",
+        note: ok
+          ? latest.textContent.trim() + "（最遅の日付・時刻は変更なし）"
+          : "手動で選択してください",
+      });
+    }
+
     // カテゴリ: 選択済みで候補と一致すれば OK。未選択なら保留データを置き、
     // このページの入力を全部終えたあとで選択ページへ遷移する（最後に処理）。
     let pendingCategoryNav = null;
@@ -1266,6 +1779,15 @@
           [CATEGORY_PENDING_KEY]: {
             segments: pendingCategoryNav.segments,
             path: data.categoryText,
+            // 復帰後の配送方法の再適用に使うため、入力時点で使った
+            // 配送リストを保留データにも持たせる（復帰時にコピーデータを
+            // 読み直すと単一方法に化けることがあったため、こちらを正とする）。
+            shipList:
+              data.shippingMethods && data.shippingMethods.length
+                ? data.shippingMethods
+                : data.shippingMethod
+                  ? [{ name: data.shippingMethod, official: null }]
+                  : null,
             at: Date.now(),
           },
         });
@@ -1284,9 +1806,213 @@
     }
   }
 
+  // ---- 管理プログラムの自動出品タスク (別アカウントへのコピー出品) ----
+  // background が autoFillRequest (target=yahoo) を置いてこのページを
+  // 開いた場合だけ発火する。通常の手動コピー&入力では絶対に送信しない。
+  // 結果は storage の lastSubmitReport に残し、background が拾って
+  // 管理プログラムへ返す (Mercari 版と同じ契約)。
+  const YAHOO_TASK_FLOW_KEY = "yahooTaskFlow";
+
+  async function writeYahooSubmitReport(req, patch) {
+    try {
+      await chrome.storage.local.set({
+        lastSubmitReport: Object.assign(
+          { at: Date.now(), taskId: req.managerTaskId, url: location.href },
+          patch
+        ),
+      });
+    } catch (e) { /* noop */ }
+    try {
+      const st = await chrome.storage.local.get("lastFillReport");
+      const fr = st.lastFillReport;
+      if (fr && Array.isArray(fr.lines)) {
+        FF.showPanel(fr.title || "Yahoo!オークション 出品フォーム入力結果", [
+          ...fr.lines.filter((l) => l.label !== "自動出品"),
+          {
+            label: "自動出品",
+            status: patch.ok ? "ok" : "fail",
+            note: patch.ok ? "出品しました" : (patch.message || "失敗しました"),
+          },
+        ]);
+      }
+    } catch (e) { /* noop */ }
+  }
+
+  function findYahooSubmitButton(exclude) {
+    const visible = (el) => {
+      const s = getComputedStyle(el);
+      return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+    };
+    const cands = Array.from(
+      document.querySelectorAll('button, input[type="submit"], input[type="button"]')
+    ).filter(visible);
+    return (
+      cands.find((el) => {
+        if (el === exclude) return false;
+        const t = (el.innerText || el.value || "").replace(/\s+/g, " ").trim();
+        return t.includes("出品する") && !t.includes("キャンセル") && !t.includes("一時保存");
+      }) || null
+    );
+  }
+
+  function findYahooCompletionUrl() {
+    const bodyText = (document.body && document.body.innerText) || "";
+    if (!/出品が完了|出品手続きが完了|出品できました/.test(bodyText)) return null;
+    const anchors = Array.from(document.querySelectorAll('a[href*="/jp/auction/"]'));
+    for (const a of anchors) {
+      const m = String(a.getAttribute("href") || "").match(/\/jp\/auction\/([a-zA-Z]?\d+)/);
+      if (m) return "https://auctions.yahoo.co.jp/jp/auction/" + m[1];
+    }
+    return null;
+  }
+
+  function findYahooFormError() {
+    const visible = (el) => {
+      const s = getComputedStyle(el);
+      return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+    };
+    const els = Array.from(
+      document.querySelectorAll('[class*="error" i], [class*="alert" i], [role="alert"]')
+    ).filter(visible);
+    for (const el of els) {
+      const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+      if (t.length >= 4 && t.length <= 200 && /必須|入力してください|選択してください|出品できません|エラーが発生/.test(t)) {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  async function submitYahooListing(req) {
+    const btn = findYahooSubmitButton(null);
+    if (!btn) {
+      await writeYahooSubmitReport(req, { ok: false, message: "出品ボタンが見つかりませんでした" });
+      return;
+    }
+    FF.clickLikeUser(btn);
+    const deadline = Date.now() + 90 * 1000;
+    let confirmClicked = false;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const doneUrl = findYahooCompletionUrl();
+      if (doneUrl) {
+        await writeYahooSubmitReport(req, { ok: true, listingUrl: doneUrl, message: "出品しました" });
+        return;
+      }
+      // 確認ページが挟まる場合は 1 回だけ「出品する」を押す。
+      if (!confirmClicked) {
+        const b2 = findYahooSubmitButton(btn);
+        if (b2) {
+          confirmClicked = true;
+          FF.clickLikeUser(b2);
+          continue;
+        }
+      }
+      const err = findYahooFormError();
+      if (err) {
+        await writeYahooSubmitReport(req, { ok: false, message: "出品できませんでした: " + err });
+        return;
+      }
+    }
+    await writeYahooSubmitReport(req, {
+      ok: false,
+      message: "出品結果を確認できませんでした（タイムアウト）",
+    });
+  }
+
+  // 入力レポートを確認してから送信フェーズへ進める。失敗項目や
+  // カテゴリ未選択があれば送信しない (Mercari 版と同じガード)。
+  async function maybeSubmitYahoo(req) {
+    try { await chrome.storage.local.remove(YAHOO_TASK_FLOW_KEY); } catch (e) { /* noop */ }
+    if (!req.autoSubmit) return;
+    // 入力レポートの storage 書き込みは非同期 (fire-and-forget) なので、
+    // このタスク開始以降のレポートが届くまで少し待つ。古いレポートで
+    // 判定しないための鮮度チェック。
+    let fr = null;
+    for (let i = 0; i < 8; i++) {
+      try {
+        const st = await chrome.storage.local.get("lastFillReport");
+        if (st.lastFillReport && st.lastFillReport.at >= (req.flowAt || 0)) {
+          fr = st.lastFillReport;
+          break;
+        }
+      } catch (e) { /* noop */ }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    const lines = fr && Array.isArray(fr.lines) ? fr.lines : [];
+    const fails = lines.filter((l) => l.status === "fail");
+    const catLine = lines.find((l) => l.label === "カテゴリ");
+    if (!fr || fails.length || (catLine && catLine.status !== "ok")) {
+      const reasons = fails.map((l) => l.label);
+      if (catLine && catLine.status !== "ok") reasons.push("カテゴリ未選択");
+      await writeYahooSubmitReport(req, {
+        ok: false,
+        message:
+          "入力に問題があるため出品しませんでした: " +
+          (reasons.length ? reasons.join(", ") : "入力レポートなし"),
+      });
+      return;
+    }
+    await submitYahooListing(req);
+  }
+
   // ボタンはトップフレームだけに置く（子フレームでは message 連携のみ）。
   if (window === window.top) {
     FF.mountFillButton(handleFill, null, "yahoo");
+    // 管理タスクの自動開始: autoFillRequest (target=yahoo) が新しく
+    // 置かれていたら、コピーデータの管理タスク印と照合してから
+    // 自動入力 → (カテゴリ往復を挟む場合は戻り側で) 送信へ進む。
+    (async () => {
+      let req = null;
+      try {
+        const st = await chrome.storage.local.get("autoFillRequest");
+        const r = st.autoFillRequest;
+        if (
+          r && r.target === "yahoo" && r.status === "ready" &&
+          Date.now() - (r.at || 0) < 10 * 60 * 1000
+        ) {
+          req = r;
+        }
+      } catch (e) { /* noop */ }
+      if (!req) return;
+      try { await chrome.storage.local.remove("autoFillRequest"); } catch (e) { /* noop */ }
+      const flowAt = Date.now();
+      try {
+        const data = await FC.load();
+        const mt = data && data.managerTask;
+        if (!data || !mt || mt.id !== req.managerTaskId) {
+          await writeYahooSubmitReport(req, {
+            ok: false,
+            message: "このタブの商品データが管理タスクと一致しません",
+          });
+          return;
+        }
+        await chrome.storage.local.set({
+          [YAHOO_TASK_FLOW_KEY]: {
+            managerTaskId: req.managerTaskId,
+            autoSubmit: !!req.autoSubmit,
+            productNo: req.productNo || null,
+            sourceItemId: req.sourceItemId || null,
+            flowAt,
+            at: Date.now(),
+          },
+        });
+        await handleFill();
+        // カテゴリ選択ページへ遷移する場合は、戻り側の照合後に続行する。
+        let navPending = false;
+        try {
+          const p = await chrome.storage.local.get(CATEGORY_PENDING_KEY);
+          navPending = !!p[CATEGORY_PENDING_KEY];
+        } catch (e) { /* noop */ }
+        if (navPending) return;
+        await maybeSubmitYahoo({ ...req, flowAt });
+      } catch (e) {
+        await writeYahooSubmitReport(req, {
+          ok: false,
+          message: String((e && e.message) || e),
+        });
+      }
+    })();
     // カテゴリ選択ページから戻ってきたら、保留データと実際の選択を照合する。
     (async () => {
       for (let i = 0; i < 5; i++) {
@@ -1305,6 +2031,79 @@
         if (catInput && catInput.value && catInput.value !== "0" && shown.includes(leaf)) {
           try { await chrome.storage.local.remove(CATEGORY_PENDING_KEY); } catch (e) { /* noop */ }
           FC.ui.showToast("カテゴリを自動選択しました：" + (pending.path || shown));
+          // 配送方法の再確認: カテゴリ選択ページへの遷移・復帰で配送方法の
+          // チェック状態がリセットされることがある（実測 2026-11-26:
+          // パネルは OK でも復帰後のフォームは未選択だった）。コピーデータと
+          // 現在の状態を照合し、消えていたらもう一度だけ適用する。
+          let shipFix = null;
+          try {
+            // 配送リストは保留データ（入力時点で保存したもの）を正とし、
+            // 無い場合だけコピーデータを読み直す。
+            let list =
+              pending.shipList && pending.shipList.length ? pending.shipList : null;
+            if (!list) {
+              const d = await FC.load();
+              if (
+                d &&
+                d.source === "yahoo" &&
+                (d.shippingMethod || (d.shippingMethods && d.shippingMethods.length))
+              ) {
+                list =
+                  d.shippingMethods && d.shippingMethods.length
+                    ? d.shippingMethods
+                    : [{ name: d.shippingMethod, official: null }];
+              }
+            }
+            if (list) {
+              // 配送セクションの描画を待ってから照合する（復帰直後は
+              // カードがまだ描画されておらず空振りすることがある）。
+              for (let w = 0; w < 12; w++) {
+                if (
+                  collectMemberCards().length ||
+                  document.querySelector('input[name="shipmethod_dummy"]')
+                ) {
+                  break;
+                }
+                await new Promise((r) => setTimeout(r, 500));
+              }
+              // Yahoo の下書き復元は遅れて完了することがある（実測
+              // 2026-11-26: 「その他」ブロックが判定の直後に戻ってきた）。
+              // 最大 3 秒だけ待って状態が揃えば再適用は不要（ユーザーの
+              // 指定 2026-11-26: 待ちは 3 秒で十分）。
+              for (let w = 0; w < 6 && !verifyShipState(list); w++) {
+                await new Promise((r) => setTimeout(r, 500));
+              }
+              if (!verifyShipState(list)) {
+                const res =
+                  list.length > 1 || list[0].official != null
+                    ? await selectShipMethods(list)
+                    : await selectShipMethod(list[0].name, {
+                        prefer:
+                          list[0].official === true
+                            ? "card"
+                            : list[0].official === false
+                              ? "other"
+                              : null,
+                      });
+                shipFix = {
+                  status: res.ok ? "ok" : "fail",
+                  note:
+                    (res.note ||
+                      (res.ok
+                        ? list
+                            .map((m) => (m.official ? "おてがる配送" : "") + m.name)
+                            .join("＋")
+                        : "自動選択できませんでした（候補：" +
+                          list[0].name +
+                          "） " +
+                          (res.diag || ""))) +
+                    "（カテゴリ復帰後に再適用・" +
+                    list.length +
+                    "件）",
+                };
+              }
+            }
+          } catch (e) { /* noop */ }
           // 結果パネルはカテゴリ選択ページへの遷移で DOM ごと消えてしまう
           // （表示されるのは遷移前の 1 秒弱だけ）。戻ってきたら、保存済みの
           // レポートのカテゴリ行を OK に差し替えてパネルを再表示する。
@@ -1312,15 +2111,28 @@
             const repRes = await chrome.storage.local.get("lastFillReport");
             const rep = repRes.lastFillReport;
             if (rep && Array.isArray(rep.lines)) {
-              const lines = rep.lines.map((l) =>
-                l.label === "カテゴリ"
-                  ? { label: l.label, status: "ok", note: pending.path || shown }
-                  : l
-              );
+              const lines = rep.lines.map((l) => {
+                if (l.label === "カテゴリ") {
+                  return { label: l.label, status: "ok", note: pending.path || shown };
+                }
+                if (l.label === "配送方法" && shipFix) {
+                  return { label: l.label, status: shipFix.status, note: shipFix.note };
+                }
+                return l;
+              });
               FF.showPanel(
                 rep.title || "Yahoo!オークション 出品フォーム入力結果",
                 lines
               );
+            }
+          } catch (e) { /* noop */ }
+          // 管理タスクの送信フェーズはカテゴリ往復を跨いでここで続行
+          // する (カテゴリ照合が済んだこの時点でだけ進める)。
+          try {
+            const fs = await chrome.storage.local.get(YAHOO_TASK_FLOW_KEY);
+            const flow = fs[YAHOO_TASK_FLOW_KEY];
+            if (flow && Date.now() - (flow.at || 0) < 10 * 60 * 1000) {
+              await maybeSubmitYahoo(flow);
             }
           } catch (e) { /* noop */ }
           return;

@@ -239,6 +239,7 @@ const MANAGER_DEFAULTS = {
 };
 const MANAGER_SELL_URLS = {
   mercari: "https://jp.mercari.com/sell/create",
+  yahoo: "https://auctions.yahoo.co.jp/jp/show/submit",
 };
 let managerRunning = false;
 let soldScanRunning = false;
@@ -1509,6 +1510,12 @@ async function pollManagerTasks(why) {
     else if (task.type === "delist" && task.platform === "yahoo")
       await executeYahooDelistTask(cfg, task);
     else if (task.type === "delist") await executeMercariDelistTask(cfg, task);
+    // 別アカウントへのコピー出品 (copyMode) は Yahoo でも再出品
+    // (システムの再出品) ではなくコピー経路で実行する。再出品は
+    // 元アカウントの終了オークションを操作するので、他アカウント
+    // のブラウザでは所有権なしで必ず失敗する。
+    else if (task.platform === "yahoo" && task.type === "relist" && task.copyMode)
+      await executeManagerTask(cfg, task);
     else if (task.platform === "yahoo") await executeYahooManagerTask(cfg, task);
     else await executeManagerTask(cfg, task);
   } catch (e) {
@@ -1552,11 +1559,12 @@ async function executeManagerTask(cfg, task) {
       // ---- 再出品タスク: 参照商品ページを開き、通常のコピーで staging ----
       // タイトル・説明・価格・画像はすべて参照商品からコピーする
       // （管理プログラムのローカル画像は使わない）。
-      if (
-        !/^https:\/\/jp\.mercari\.com\/item\/[A-Za-z0-9]+/.test(
-          task.itemUrl || ""
-        )
-      ) {
+      const isYahoo = task.platform === "yahoo";
+      const idRe = isYahoo ? /\/auction\/([a-zA-Z]?\d+)/ : /\/item\/(m[A-Za-z0-9]+)/;
+      const urlRe = isYahoo
+        ? /^https:\/\/auctions\.yahoo\.co\.jp\/jp\/auction\/[a-zA-Z]?\d+/
+        : /^https:\/\/jp\.mercari\.com\/item\/[A-Za-z0-9]+/;
+      if (!urlRe.test(task.itemUrl || "")) {
         throw new Error("参照商品の URL が不正です: " + (task.itemUrl || ""));
       }
       const itemTab = await chrome.tabs.create({
@@ -1572,21 +1580,26 @@ async function executeManagerTask(cfg, task) {
       await remoteSleep(3000); // SPA の描画待ち
       // v0.12.0 所有権ゲート: 出品者向けコントロールが見えなければ
       // 他アカウントの商品とみなし、タスクを失敗にせずキューへ返却する。
-      const ownProbe = await probeMercariOwnership(itemTab.id);
-      if (!ownProbe.isOwner) {
-        try {
-          await chrome.tabs.remove(itemTab.id);
-        } catch (e) {
-          /* noop */
+      // ただし別アカウントへのコピー出品 (copyMode) では参照元は
+      // 他アカウントの公開商品が正解なので、ゲートを掛けない
+      // (掛けると永遠にキューへ返却されて失敗する)。
+      if (!isYahoo && !task.copyMode) {
+        const ownProbe = await probeMercariOwnership(itemTab.id);
+        if (!ownProbe.isOwner) {
+          try {
+            await chrome.tabs.remove(itemTab.id);
+          } catch (e) {
+            /* noop */
+          }
+          await releaseManagerTask(cfg, task, "not-owner");
+          await setManagerConfig({
+            lastStatus:
+              "所有権なしのためタスクを返却しました（メルカリ " +
+              (task.product_no || task.id) +
+              "）",
+          });
+          return;
         }
-        await releaseManagerTask(cfg, task, "not-owner");
-        await setManagerConfig({
-          lastStatus:
-            "所有権なしのためタスクを返却しました（メルカリ " +
-            (task.product_no || task.id) +
-            "）",
-        });
-        return;
       }
       const copyRes = await sendToTabWithRetry(
         itemTab.id,
@@ -1600,16 +1613,17 @@ async function executeManagerTask(cfg, task) {
             ((copyRes && copyRes.error) || "不明なエラー")
         );
       }
-      const expectedSourceId =
-        String(task.itemUrl || "").match(/\/item\/(m[A-Za-z0-9]+)/) || [];
+      const expectedSourceId = String(task.itemUrl || "").match(idRe) || [];
       expectedSourceItemId = expectedSourceId[1] || null;
-      const copiedSourceId =
-        copyRes.summary &&
-        String(copyRes.summary.sourceUrl || "").match(/\/item\/(m[A-Za-z0-9]+)/);
-      const sourceMismatch =
-        !expectedSourceId[1] ||
-        !copiedSourceId ||
-        copiedSourceId[1] !== expectedSourceId[1];
+      let copiedSourceId = null;
+      let sourceMismatch = !expectedSourceId[1];
+      if (!isYahoo) {
+        copiedSourceId =
+          copyRes.summary &&
+          String(copyRes.summary.sourceUrl || "").match(idRe);
+        sourceMismatch =
+          sourceMismatch || !copiedSourceId || copiedSourceId[1] !== expectedSourceId[1];
+      }
       try {
         await chrome.tabs.remove(itemTab.id);
       } catch (e) {
@@ -1628,6 +1642,20 @@ async function executeManagerTask(cfg, task) {
       // ことを copyData に印す（filler の表示と送信ガードが参照する）。
       const st = await chrome.storage.local.get("copyData");
       const cd = st.copyData || {};
+      if (isYahoo) {
+        // Yahoo のリモートコピーは summary に URL を含まないので、
+        // 保存された copyData の sourceUrl で参照元を検証する。
+        const copiedId = String(cd.sourceUrl || "").match(idRe);
+        if (!copiedId || copiedId[1] !== expectedSourceItemId) {
+          throw new Error(
+            "参照商品 ID が一致しません（指定: " +
+              (expectedSourceItemId || "不明") +
+              "、読み取り: " +
+              ((copiedId && copiedId[1]) || "不明") +
+              "）。出品を中止しました。"
+          );
+        }
+      }
       cd.inventoryCode = task.product_no || null;
       cd.managerTask = {
         id: task.id,
@@ -1731,7 +1759,8 @@ async function executeManagerTask(cfg, task) {
     }
 
     // ---- 結果待ち: 入力レポート →（autoSubmit 時）送信レポート ----
-    const deadline = Date.now() + 4 * 60 * 1000;
+    // Yahoo のコピー出品はカテゴリ往復 + 送信確認で時間がかかる。
+    const deadline = Date.now() + (task.platform === "yahoo" ? 8 : 4) * 60 * 1000;
     let fillReport = null;
     let submitReport = null;
     while (Date.now() < deadline) {
@@ -1795,6 +1824,14 @@ async function executeManagerTask(cfg, task) {
     await postResult(false, null, String((e && e.message) || e));
   } finally {
     stopKeepAlive();
+    // 消費されなかった autoFillRequest を残さない (後から手動で開いた
+    // 出品ページで誤発火させないため)。タスクのタブはロード時に
+    // 先に消費しているので、ここで消しても競合しない。
+    try {
+      await chrome.storage.local.remove("autoFillRequest");
+    } catch (e) {
+      /* noop */
+    }
   }
 }
 
