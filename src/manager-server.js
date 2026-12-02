@@ -83,7 +83,13 @@ function createManagerServer(options) {
     for (const it of scan.items.slice(0, 3000)) {
       const id = it && it.id != null ? String(it.id).slice(0, 64) : "";
       if (!id) continue;
-      items.push({ id, title: it.title != null ? String(it.title).slice(0, 300) : "" });
+      // price は v0.1.29 で拡張が一覧行から拾うようになった値。ここで
+      // 落とすと绑定画面まで届かない (sanitizeCodeScan と同じ轍)。
+      const price =
+        it.price != null && Number.isFinite(Number(it.price)) && Number(it.price) > 0
+          ? Math.round(Number(it.price))
+          : null;
+      items.push({ id, title: it.title != null ? String(it.title).slice(0, 300) : "", price });
     }
     return { complete: !!scan.complete, items };
   }
@@ -100,7 +106,26 @@ function createManagerServer(options) {
         ? r.texts.slice(0, 4).map((t) => String(t || "").slice(0, 9000))
         : [];
       const condition = r.condition != null ? String(r.condition).slice(0, 120) : null;
-      results.push({ listingId, texts, condition });
+      // price (v0.1.19〜) と diag (v0.1.22〜) は拡張が送っているのに、
+      // この整形が長らく {listingId, texts, condition} だけに絞って
+      // いたため、商品页价格も診断もここで落ち続けていた (2026-12-02
+      // 実データで発覚)。落とさず通す。
+      const price =
+        r.price != null && Number.isFinite(Number(r.price)) && Number(r.price) > 0
+          ? Math.round(Number(r.price))
+          : null;
+      let diag = null;
+      if (r.diag && typeof r.diag === "object") {
+        diag = {
+          desc: Number.isFinite(Number(r.diag.desc)) ? Number(r.diag.desc) : 0,
+          cond: r.diag.cond != null ? String(r.diag.cond).slice(0, 24) : "",
+          condLine: r.diag.condLine != null ? String(r.diag.condLine).slice(0, 60) : "",
+          price: r.diag.price != null ? String(r.diag.price).slice(0, 24) : "",
+          nd: !!r.diag.nd,
+          cands: Number.isFinite(Number(r.diag.cands)) ? Number(r.diag.cands) : 0,
+        };
+      }
+      results.push({ listingId, texts, condition, price, diag });
     }
     return { results };
   }
