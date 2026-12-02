@@ -2490,6 +2490,24 @@ async function scanSellingListEntries(tabId, stopWhen) {
       func: () => {
         const links = Array.from(document.querySelectorAll("a[href]"));
         const entries = [];
+        const rowPriceOf = (a) => {
+          let row = a.closest("tr") || a.closest("li");
+          if (!row) {
+            let el = a;
+            for (let i = 0; i < 6 && el; i++) {
+              el = el.parentElement;
+              if (!el) break;
+              const t = String(el.innerText || "");
+              if (/(\u00a5|\uffe5|\u5186)/.test(t) && t.length <= 400) { row = el; break; }
+            }
+          }
+          if (!row) return null;
+          const t = String(row.innerText || row.textContent || "");
+          const m = t.match(/(?:\u00a5|\uffe5)\s*([\d,]+)/) || t.match(/([\d,]+)\s*\u5186/);
+          if (!m) return null;
+          const n = Number(m[1].replace(/,/g, ""));
+          return Number.isFinite(n) && n > 0 ? n : null;
+        };
         let nextUrl = null;
         for (const a of links) {
           try {
@@ -2499,6 +2517,7 @@ async function scanSellingListEntries(tabId, stopWhen) {
               entries.push({
                 id: m[1],
                 title: String(a.innerText || "").replace(/\s+/g, " ").trim(),
+                price: typeof rowPriceOf === "function" ? rowPriceOf(a) : null,
               });
             }
           } catch (e) {
@@ -2531,7 +2550,9 @@ async function scanSellingListEntries(tabId, stopWhen) {
     for (const e of r.entries) {
       const prev = byId.get(e.id);
       if (!prev || (e.title && e.title.length > (prev.title || "").length)) {
-        byId.set(e.id, e);
+        byId.set(e.id, !e.price && prev && prev.price ? { ...e, price: prev.price } : e);
+      } else if (!prev.price && e.price) {
+        prev.price = e.price;
       }
     }
     if (stopWhen && stopWhen(Array.from(byId.values()))) break;
@@ -2562,6 +2583,24 @@ async function scanSellingListEntriesEx(tabId) {
       func: () => {
         const links = Array.from(document.querySelectorAll("a[href]"));
         const entries = [];
+        const rowPriceOf = (a) => {
+          let row = a.closest("tr") || a.closest("li");
+          if (!row) {
+            let el = a;
+            for (let i = 0; i < 6 && el; i++) {
+              el = el.parentElement;
+              if (!el) break;
+              const t = String(el.innerText || "");
+              if (/(\u00a5|\uffe5|\u5186)/.test(t) && t.length <= 400) { row = el; break; }
+            }
+          }
+          if (!row) return null;
+          const t = String(row.innerText || row.textContent || "");
+          const m = t.match(/(?:\u00a5|\uffe5)\s*([\d,]+)/) || t.match(/([\d,]+)\s*\u5186/);
+          if (!m) return null;
+          const n = Number(m[1].replace(/,/g, ""));
+          return Number.isFinite(n) && n > 0 ? n : null;
+        };
         let nextUrl = null;
         for (const a of links) {
           try {
@@ -2571,6 +2610,7 @@ async function scanSellingListEntriesEx(tabId) {
               entries.push({
                 id: m[1],
                 title: String(a.innerText || "").replace(/\s+/g, " ").trim(),
+                price: typeof rowPriceOf === "function" ? rowPriceOf(a) : null,
               });
             }
           } catch (e) {
@@ -2603,7 +2643,9 @@ async function scanSellingListEntriesEx(tabId) {
     for (const e of r.entries) {
       const prev = byId.get(e.id);
       if (!prev || (e.title && e.title.length > (prev.title || "").length)) {
-        byId.set(e.id, e);
+        byId.set(e.id, !e.price && prev && prev.price ? { ...e, price: prev.price } : e);
+      } else if (!prev.price && e.price) {
+        prev.price = e.price;
       }
     }
     if (!r.nextUrl) {
@@ -3110,6 +3152,21 @@ async function readDescriptionTexts(tabId) {
             if (hit) {
               price = parseAmt(hit.textContent);
               if (price != null) diag.price = "leaf";
+            }
+          }
+          if (price == null) {
+            // Yahoo の価格表示は「1,600円」形式 (¥ 記号なし・円サフィックス、
+            // 「即決 1,600円（税0円）」のように末端要素が金額を持つ)。
+            const hit = leaves.find(
+              (el) => {
+                if (el.children.length !== 0) return false;
+                const t = String(el.textContent || "").trim();
+                return /^[\d,]+円$/.test(t) || (/^[\d,]+円/.test(t) && t.length <= 16);
+              }
+            );
+            if (hit) {
+              price = parseAmt(hit.textContent);
+              if (price != null) diag.price = "leafyen";
             }
           }
         }
@@ -3634,6 +3691,24 @@ async function resolveYahooRelistedId(tabId, oldId, title) {
       func: () => {
         const links = Array.from(document.querySelectorAll("a[href]"));
         const entries = [];
+        const rowPriceOf = (a) => {
+          let row = a.closest("tr") || a.closest("li");
+          if (!row) {
+            let el = a;
+            for (let i = 0; i < 6 && el; i++) {
+              el = el.parentElement;
+              if (!el) break;
+              const t = String(el.innerText || "");
+              if (/(\u00a5|\uffe5|\u5186)/.test(t) && t.length <= 400) { row = el; break; }
+            }
+          }
+          if (!row) return null;
+          const t = String(row.innerText || row.textContent || "");
+          const m = t.match(/(?:\u00a5|\uffe5)\s*([\d,]+)/) || t.match(/([\d,]+)\s*\u5186/);
+          if (!m) return null;
+          const n = Number(m[1].replace(/,/g, ""));
+          return Number.isFinite(n) && n > 0 ? n : null;
+        };
         let nextUrl = null;
         for (const a of links) {
           try {
@@ -3643,6 +3718,7 @@ async function resolveYahooRelistedId(tabId, oldId, title) {
               entries.push({
                 id: m[1],
                 title: String(a.innerText || "").replace(/\s+/g, " ").trim(),
+                price: typeof rowPriceOf === "function" ? rowPriceOf(a) : null,
               });
             }
           } catch (e) {

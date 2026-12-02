@@ -181,6 +181,9 @@ function computeHealthIssues(input) {
           ? 'https://auctions.yahoo.co.jp/jp/auction/' + lid
           : 'https://jp.mercari.com/item/' + lid),
       title,
+      // 在售列表行里读到的价格 (雅虎列表行有現在価格; 煤炉在行文本里)。
+      // 绑定表单用它预填价格, 不必再去商品页读 (用户指定 2026-12-02)。
+      price: it.price != null && Number(it.price) > 0 ? Math.round(Number(it.price)) : null,
       suggestion,
     })
   }

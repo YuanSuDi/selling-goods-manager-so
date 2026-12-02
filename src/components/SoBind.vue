@@ -51,12 +51,16 @@
     return c ? c._id : null;
   };
 
-  // 在售列表的行文本里本身就带价格 (煤炉列表行: 标题 ¥ 8,200 いいね数
-  // コメント数 更新时间)。扫描在售出品时整行都存进了 issue.title, 所以
-  // 价格不用再去商品页读一遍, 直接从行文本里取第一个 ¥ 金额
-  // (用户指定 2026-12-02)。雅虎的行文本 (标题链接) 不带价格, 取不到
-  // 就留空, 继续靠扫描编号从商品页读。
+  // 在售列表的行里本身就带价格: 煤炉列表行整行存进了 issue.title
+  // (标题 ¥ 8,200 いいね数…), 从文本取第一个 ¥ 金额; 雅虎列表行有
+  // 現在価格列, 扫描时结构化读进 issue.price。所以价格不用再去商品页
+  // 读一遍 (用户指定 2026-12-02)。两个来源都没有才留空, 靠扫描编号
+  // 从商品页读。
   const titlePrice = (issue) => {
+    // 扫描在售出品时从列表行结构化读到的价格 (雅虎) 优先。
+    if (issue && issue.price != null && Number(issue.price) > 0) {
+      return Math.round(Number(issue.price));
+    }
     const m = String((issue && issue.title) || '').match(/¥\s*([\d,]+)/);
     if (!m) return null;
     const n = Number(m[1].replace(/,/g, ''));
