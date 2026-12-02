@@ -40,23 +40,36 @@
     form.clearToken = false;
   };
 
-  // 平台状况识别映射: 左边是 Mercari / Yahoo 商品页的状况标签,
+  // 平台状况识别映射 (按平台分开): 左边是商品页的状况标签,
   // 右边选一个状况名, 绑定时自动预填 (可改)。'' = 不自动填。
-  const condLabels = computed(() => (soState.value && soState.value.condLabels) || []);
+  const COND_PLATFORMS = [
+    { key: 'mercari', name: '煤炉 (Mercari)' },
+    { key: 'yahoo', name: '雅虎 (Yahoo)' },
+  ];
+  const condLabels = computed(() => (soState.value && soState.value.condLabels) || {});
   const condMapForm = reactive({});
+  const condKey = (p, label) => p + '|' + label;
   watch(
     () => soState.value && soState.value.condMap,
     (m) => {
       if (!m) return;
-      for (const label of condLabels.value) {
-        if (!(label in condMapForm)) condMapForm[label] = m[label] || '';
+      for (const p of COND_PLATFORMS) {
+        for (const label of condLabels.value[p.key] || []) {
+          const k = condKey(p.key, label);
+          if (!(k in condMapForm)) condMapForm[k] = (m[p.key] && m[p.key][label]) || '';
+        }
       }
     },
     { immediate: true }
   );
   const saveCondMap = () => {
     const map = {};
-    for (const label of condLabels.value) map[label] = condMapForm[label] || '';
+    for (const p of COND_PLATFORMS) {
+      map[p.key] = {};
+      for (const label of condLabels.value[p.key] || []) {
+        map[p.key][label] = condMapForm[condKey(p.key, label)] || '';
+      }
+    }
     soSetCondMap(map);
   };
 
@@ -116,14 +129,17 @@
       绑定出品时, 程序会读商品页标注的状况 (扫描编号时顺带读到), 按下表自动预填状况, 预填后仍可手改。
       「没说明书」「只有本体」这类是配件情况, 从平台成色标签看不出来, 不会自动填。
     </div>
-    <div v-for="label in condLabels" :key="label" class="cond-row">
-      <span style="width: 200px">{{ label }}</span>
-      <span>→</span>
-      <a-select v-model:value="condMapForm[label]" style="width: 200px" placeholder="不自动填">
-        <a-select-option value="">不自动填</a-select-option>
-        <a-select-option v-for="c in conditions" :key="c._id" :value="c.name">{{ c.name }}</a-select-option>
-      </a-select>
-    </div>
+    <template v-for="p in COND_PLATFORMS" :key="p.key">
+      <div style="font-weight: 600; margin: 10px 0 6px">{{ p.name }}</div>
+      <div v-for="label in condLabels[p.key] || []" :key="p.key + label" class="cond-row">
+        <span style="width: 200px">{{ label }}</span>
+        <span>→</span>
+        <a-select v-model:value="condMapForm[condKey(p.key, label)]" style="width: 200px" placeholder="不自动填">
+          <a-select-option value="">不自动填</a-select-option>
+          <a-select-option v-for="c in conditions" :key="c._id" :value="c.name">{{ c.name }}</a-select-option>
+        </a-select>
+      </div>
+    </template>
     <a-button size="small" type="primary" @click="saveCondMap">保存映射</a-button>
 
     <a-divider orientation="left">状况字典</a-divider>

@@ -44,7 +44,8 @@
     const r = codeResults.value[issue.listingId];
     const text = r && r.conditionText;
     if (!text) return null;
-    const name = condMap.value[text];
+    const perPlatform = condMap.value[issue.platform] || {};
+    const name = perPlatform[text];
     if (!name) return null;
     const c = conditions.value.find((x) => x.name === name);
     return c ? c._id : null;

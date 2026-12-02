@@ -148,28 +148,63 @@ function cellNumber(values, title) {
   return 0
 }
 
-// ---- 平台状况 → 状况字典 的识别映射 ----
-// Mercari / Yahoo 的「商品の状態」是 6 档成色标尺; So 的状况字典里
-// 新品/九层新/使用痕迹明显 是成色, 没说明书/只有本体 是配件完整度 —
-// 后者从平台成色标签读不出来, 永远不自动填。映射值是状况名 (不是 id),
-// 渲染端按名对字典; 他在设置里可逐项改或关掉 (值为空字符串 = 不自动填)。
-const PLATFORM_COND_LABELS = [
-  '新品、未使用',
-  '未使用',
-  '未使用に近い',
-  '目立った傷や汚れなし',
-  'やや傷や汚れあり',
-  '傷や汚れあり',
-  '全体的に状態が悪い',
-]
+// ---- 平台状况 → 状况字典 的识别映射 (按平台分开) ----
+// 煤炉和雅虎的状况体系不一样, 不能共用一张表:
+// - Mercari: 最高档叫「新品、未使用」, 共 6 档。
+// - Yahoo 拍卖: 最高档只叫「未使用」, 其余 5 档文字与煤炉相同,
+//   但同名不等于分级口径相同, 所以映射按平台各存一份, 他可各配各的。
+// So 的状况字典里 新品/九层新/使用痕迹明显 是成色, 没说明书/只有本体
+// 是配件完整度 — 后者从平台成色标签读不出来, 永远不自动填。
+// 映射值是状况名 (不是 id), 渲染端按名对字典; 值为空 = 不自动填。
+const PLATFORM_COND_LABELS = {
+  mercari: [
+    '新品、未使用',
+    '未使用に近い',
+    '目立った傷や汚れなし',
+    'やや傷や汚れあり',
+    '傷や汚れあり',
+    '全体的に状態が悪い',
+  ],
+  yahoo: [
+    '未使用',
+    '未使用に近い',
+    '目立った傷や汚れなし',
+    'やや傷や汚れあり',
+    '傷や汚れあり',
+    '全体的に状態が悪い',
+  ],
+}
+const COND_MAP_PLATFORMS = Object.keys(PLATFORM_COND_LABELS)
+function defaultCondMapFor(platform) {
+  const top = platform === 'yahoo' ? '未使用' : '新品、未使用'
+  return {
+    [top]: '新品',
+    '未使用に近い': '九层新',
+    '目立った傷や汚れなし': '九层新',
+    'やや傷や汚れあり': '使用痕迹明显',
+    '傷や汚れあり': '使用痕迹明显',
+    '全体的に状態が悪い': '使用痕迹明显',
+  }
+}
 const DEFAULT_COND_MAP = {
-  '新品、未使用': '新品',
-  '未使用': '新品',
-  '未使用に近い': '九层新',
-  '目立った傷や汚れなし': '九层新',
-  'やや傷や汚れあり': '使用痕迹明显',
-  '傷や汚れあり': '使用痕迹明显',
-  '全体的に状態が悪い': '使用痕迹明显',
+  mercari: defaultCondMapFor('mercari'),
+  yahoo: defaultCondMapFor('yahoo'),
+}
+// 生效映射 = 默认 + 他保存的覆盖。v0.1.11 存过一张不分平台的平表:
+// 认出来后当作两个平台共同的覆盖迁移, 不丢他的设置。
+function effectiveCondMap(stored) {
+  const out = {}
+  const flat = stored && !stored.mercari && !stored.yahoo ? stored : null
+  for (const p of COND_MAP_PLATFORMS) {
+    out[p] = { ...DEFAULT_COND_MAP[p] }
+    const over = (stored && stored[p]) || flat
+    if (over) {
+      for (const label of PLATFORM_COND_LABELS[p]) {
+        if (typeof over[label] === 'string') out[p][label] = over[label]
+      }
+    }
+  }
+  return out
 }
 
 // ---- 主模块 ----
@@ -229,7 +264,7 @@ function createSoDoc(ctx, opts) {
       },
       pending: state.pending,
       zeroStock: state.zeroStock,
-      condMap: state.condMap || { ...DEFAULT_COND_MAP },
+      condMap: effectiveCondMap(state.condMap),
       condLabels: PLATFORM_COND_LABELS,
       ledger: state.ledger.slice(-50).reverse(),
       unrecognized: state.unrecognized,
@@ -447,12 +482,17 @@ function createSoDoc(ctx, opts) {
     sendState()
   }
 
-  // 保存平台状况映射: 只收已知标签, 值是状况名 ('' = 不自动填)。
+  // 保存平台状况映射: 按平台各一份, 只收该平台已知标签,
+  // 值是状况名 ('' = 不自动填)。
   function setCondMap(map) {
     const clean = {}
-    for (const label of PLATFORM_COND_LABELS) {
-      const v = map && map[label]
-      clean[label] = typeof v === 'string' ? v.slice(0, 50) : ''
+    for (const p of COND_MAP_PLATFORMS) {
+      clean[p] = {}
+      const src = (map && map[p]) || {}
+      for (const label of PLATFORM_COND_LABELS[p]) {
+        const v = src[label]
+        clean[p][label] = typeof v === 'string' ? v.slice(0, 50) : ''
+      }
     }
     state.condMap = clean
     saveState()
@@ -967,4 +1007,4 @@ function registerSoIpc(ctx, soDoc) {
   })
 }
 
-module.exports = { createSoDoc, registerSoIpc, analyzeSheet, findRowByCode, cellNumber, fieldText, PLATFORM_COND_LABELS, DEFAULT_COND_MAP }
+module.exports = { createSoDoc, registerSoIpc, analyzeSheet, findRowByCode, cellNumber, fieldText, PLATFORM_COND_LABELS, DEFAULT_COND_MAP, effectiveCondMap }
