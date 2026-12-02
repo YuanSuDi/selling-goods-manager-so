@@ -803,9 +803,9 @@ async function executeYahooManagerTask(cfg, task) {
     const workTab = await chrome.tabs.create({ active: true });
     workTabId = workTab.id;
     // 旧商品ページでタイトルと落札有無を取得しておく。落札者がいた
-    // 終了だけが再出品で新しい ID になり、その場合のみ送信後に
-    // 出品中一覧でタイトルから新しい ID を特定する。落札者なしの
-    // 終了は同一 ID で再開されるため一覧確認は不要。
+    // 終了だけが再出品で新しい ID になり、その場合は完了ページの
+    // 商品ページリンクから新 ID を取る。落札者なしの終了は同一 ID で
+    // 再開されるため ID の取り直し自体が不要。
     const auctionInfo = await getYahooAuctionInfo(workTabId, itemId);
     const itemTitle = auctionInfo.title;
     // v0.12.0 所有権ゲート: 再出品ページが操作できなければ他アカウントの
@@ -2235,16 +2235,33 @@ async function inspectAndAdvanceYahooRelist(
       const notices = Array.from(
         document.querySelectorAll('h1, h2, [role="alert"], [role="status"], [class*="success"], [class*="complete"]')
       ).map(visibleText).filter(Boolean);
+      // 完了ページ（/sell/jp/config/submit）には「このオークションの
+      // 商品ページを見る」リンクがあり、href に新しい出品 ID が入って
+      // いる（2026-12-02 実機確認。以前「リンクは無い」と書いたのは誤り）。
+      // まずそのリンクから新 ID を取る。出品中一覧の走査はしない
+      // （ユーザー指定 2026-12-02）。
+      const extractCompletionListingId = () => {
+        const anchors = Array.from(document.querySelectorAll('a[href*="/jp/auction/"]'));
+        let fallback = null;
+        for (const a of anchors) {
+          const m = String(a.getAttribute("href") || "").match(/\/jp\/auction\/([a-zA-Z]?\d+)/);
+          if (!m || m[1] === itemId) continue;
+          const t = String(a.innerText || "").replace(/\s+/g, " ").trim();
+          if (t.includes("商品ページを見る")) return m[1];
+          if (!fallback) fallback = m[1];
+        }
+        return fallback;
+      };
       if (
         notices.some((text) =>
           /再出品が完了しました|再出品しました|出品が完了しました|出品しました|出品完了/.test(text)
         )
       ) {
+        const cid = extractCompletionListingId();
+        if (cid) return { status: "success", listingId: cid };
         return { status: "success" };
       }
-      // 完了ページ（/sell/jp/config/submit）は「出品手続きが完了しました」と
-      // 商品タイトルだけを表示し、新しい商品へのリンクは無い。タイトルを
-      // 拾っておき、呼び出し側が出品中一覧で新しい ID を特定する材料にする。
+      // 完了ページではタイトルも拾う（結果メッセージ用）。
       const extractCompletionTitle = () => {
         const marker = "出品手続きが完了しました";
         if (!String(document.body ? document.body.innerText || "" : "").includes(marker)) return null;
@@ -2260,7 +2277,11 @@ async function inspectAndAdvanceYahooRelist(
         return lines[0] || null;
       };
       const completionTitle = extractCompletionTitle();
-      if (completionTitle) return { status: "verify", completionTitle };
+      if (completionTitle) {
+        const cid = extractCompletionListingId();
+        if (cid) return { status: "success", listingId: cid, completionTitle };
+        return { status: "verify", completionTitle };
+      }
       if (!url.pathname.startsWith("/sell/jp/show/")) {
         // 送信クリック後は /sell/jp/config/submit のような完了側のページへ
         // 遷移して終わることがある。成否は出品中一覧で確かめる。
@@ -3767,8 +3788,9 @@ async function processYahooRelistItem(tabId, item, opts) {
   // 無落札の再出品は同一 ID で再開されることが実地検証済みで、完了ページ
   // （出品手続きが完了しました）自体が Yahoo の受付確認になるため、
   // 出品中一覧の走査確認を省略し、同じ ID のまま成功として返す。
-  // 管理タスク経由（落札あり→新 ID の可能性がある）は従来どおり一覧で
-  // 新 ID を特定する（記録の listing_id を付け替える必要があるため）。
+  // 管理タスク経由（落札あり→新 ID）では、完了ページの
+  // 「このオークションの商品ページを見る」リンクから新 ID を取る
+  // （ユーザー指定 2026-12-02: 出品中一覧は引かない）。
   const skipListVerify = !!(opts && opts.skipListVerify);
   const url =
     "https://auctions.yahoo.co.jp/sell/jp/show/resubmit?aID=" +
@@ -3807,6 +3829,7 @@ async function processYahooRelistItem(tabId, item, opts) {
 
   let finalSubmitClicked = false;
   let reviewClicks = 0;
+  let verifyAttempts = 0;
   let lastCompletionTitle = "";
   for (let attempt = 0; attempt < 30; attempt++) {
     const page = await inspectAndAdvanceYahooRelist(
@@ -3826,14 +3849,19 @@ async function processYahooRelistItem(tabId, item, opts) {
         // ため出品中一覧の確認はしない（ユーザー指定 2026-11-26）。
         return { success: true, listingId: item.id };
       }
-      // Yahoo の再出品は新しいオークション ID で公開される。タイトルで
-      // 出品中一覧を引き、新しい ID を特定して返す。旧 ID のまま結果を
-      // 返すと、管理側のレコードが終了済み ID を指し続けて販売照合が壊れる。
-      const title = item.title || lastCompletionTitle || "";
-      const newId = await resolveYahooRelistedId(tabId, item.id, title);
-      if (newId) return { success: true, listingId: newId };
+      // 落札あり再出品は新しい ID で公開される。新 ID は完了ページの
+      // 「このオークションの商品ページを見る」リンクから取る
+      // （inspect 側で抽出済みなら success + listingId で既に返っている）。
+      // リンクの描画が遅れることがあるため数回だけ再確認し、それでも
+      // 取れなければ、出品中一覧は引かずに失敗として返す
+      // （ユーザー指定 2026-12-02: 一覧走査はしない）。
+      verifyAttempts++;
+      if (verifyAttempts <= 8) {
+        await remoteSleep(1500);
+        continue;
+      }
       throw new Error(
-        "送信後に出品中一覧で再出品を確認できませんでした。重複送信を避けるため処理を停止しました"
+        "再出品は完了しましたが、完了ページで新しい出品 ID を確認できませんでした。重複送信を避けるため処理を停止しました"
       );
     }
     if (page.status === "error") {
