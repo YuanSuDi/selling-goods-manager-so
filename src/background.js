@@ -142,6 +142,48 @@ function deployBundledExtension() {
   } catch (e) {
     console.warn('[ext-sync] deployment error:', e && e.message)
   }
+  ensureExternalExtensionRegistration()
+}
+
+// ---- 外部拡張レジストリ配布 (v0.1.32) ----------------------------------
+// 同梱の署名済み crx (app/furima-copy.crx) を Chrome / Edge の外部拡張
+// レジストリ (HKCU) に登録する。ブラウザは次回起動時に全プロファイルへ
+// 自動で入れる (初回だけ利用者が有効化スイッチを押す必要がある =
+// Chrome のアンチハイジャック仕様)。拡張 ID は署名鍵から決まる固定値。
+// 解包フォルダ配置 (上の deploy) とは別チャネルで、両方あってもよい
+// (同一プロファイルで両方有効にすると二重に動くので、利用側は
+// どちらか片方だけを有効にする)。
+const EXTERNAL_EXT_ID = 'mcfpoeobebngfmadacndadhbjlhlaojb'
+
+function findBundledCrx() {
+  const rel = path.join('app', 'furima-copy.crx')
+  const candidates = [
+    path.join(path.dirname(app.getPath('exe')), rel),
+    path.join(app.getAppPath(), rel),
+    path.resolve(rel),
+  ]
+  return candidates.find((c) => fs.existsSync(c)) || null
+}
+
+function ensureExternalExtensionRegistration() {
+  try {
+    if (!app.isPackaged) return
+    if (!deployedExtVersion) return
+    const crx = findBundledCrx()
+    if (!crx) return
+    const hives = [
+      'HKCU\\Software\\Google\\Chrome\\Extensions\\',
+      'HKCU\\Software\\Microsoft\\Edge\\Extensions\\',
+    ]
+    for (const hive of hives) {
+      const key = hive + EXTERNAL_EXT_ID
+      exec('reg add "' + key + '" /v path /t REG_SZ /d "' + crx + '" /f', () => {})
+      exec('reg add "' + key + '" /v version /t REG_SZ /d "' + deployedExtVersion + '" /f', () => {})
+    }
+    console.log('[ext-reg] registered external extension', EXTERNAL_EXT_ID, deployedExtVersion, crx)
+  } catch (e) {
+    console.warn('[ext-reg] registration error:', e && e.message)
+  }
 }
 
 // ---- v0.2.0: 状態・出品レコード・ノードのデータ層 -------------------------
