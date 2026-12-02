@@ -230,7 +230,9 @@
 <template>
   <div>
     <div class="toolbar">
-      <a-button type="primary" @click="startHealthScan">扫描在售出品</a-button>
+      <a-tooltip title="让每个浏览器节点读取自己账号的在售出品列表, 与记录对比: 没记录的列到下面待绑定, 记录说在售但平台没有的会标出来。">
+        <a-button type="primary" @click="startHealthScan">扫描在售出品</a-button>
+      </a-tooltip>
       <span class="hint">
         扫描会让每个浏览器节点读取自己账号的在售列表 (约 1 分钟)。
         <span v-if="updatedAt">上次扫描: {{ updatedAt }}</span>
@@ -240,10 +242,14 @@
     <a-divider orientation="left">未绑定的在售出品 ({{ unclaimed.length }})</a-divider>
     <div v-if="unclaimed.length" class="bulkbar">
       <a-checkbox :checked="pageAllSelected" @change="(e) => togglePageAll(e.target.checked)">全选本页</a-checkbox>
-      <a-button type="primary" size="small" :disabled="!selected.size" @click="bindSelected">
-        一键绑定选中 ({{ selected.size }})
-      </a-button>
-      <a-button size="small" :disabled="!selected.size" @click="scanSelected">扫描编号</a-button>
+      <a-tooltip title="把勾选的出品按各自那行填的编号/状况一次性绑定成记录; 没填编号或状况的会跳过并计数。">
+        <a-button type="primary" size="small" :disabled="!selected.size" @click="bindSelected">
+          一键绑定选中 ({{ selected.size }})
+        </a-button>
+      </a-tooltip>
+      <a-tooltip title="打开勾选出品的商品页, 从说明末尾的「商品番号:」提取编号, 并读取商品状态和价格, 自动填到各行里 (手填过的不覆盖)。一次最多 50 条。">
+        <a-button size="small" :disabled="!selected.size" @click="scanSelected">扫描编号</a-button>
+      </a-tooltip>
       <span class="hint">每条用它自己那行填的编号/状况绑定; 编号或状况没填的会跳过。扫描编号从商品说明末尾的「商品番号:」提取, 一次最多 50 条。</span>
     </div>
     <a-empty v-if="!unclaimed.length" description="没有未绑定的出品。先点上面的扫描。" />
@@ -281,8 +287,12 @@
         />
         <span class="sw">自动补货 <a-switch v-model:checked="formFor(issue).autoRestock" size="small" /></span>
         <span class="sw">自动下架 <a-switch v-model:checked="formFor(issue).autoDelist" size="small" /></span>
-        <a-button type="primary" size="small" @click="bindIssue(issue)">绑定</a-button>
-        <a-button size="small" type="text" @click="dismissHealthIssue(issue.key)">忽略</a-button>
+        <a-tooltip title="把这条在售出品登记成一条出品记录, 绑到左边填的编号+状况上; 之后它的卖出会被程序检测并扣文档库存。">
+          <a-button type="primary" size="small" @click="bindIssue(issue)">绑定</a-button>
+        </a-tooltip>
+        <a-tooltip title="这条先不绑, 从列表里去掉 (不影响平台上的出品; 下次扫描还可能再出现)。">
+          <a-button size="small" type="text" @click="dismissHealthIssue(issue.key)">忽略</a-button>
+        </a-tooltip>
         <span v-if="scanNote(issue)" class="scannote">{{ scanNote(issue) }}</span>
         <span v-if="diagText(issue)" class="condhint">{{ diagText(issue) }}</span>
       </div>
@@ -311,7 +321,9 @@
         <a-select-option v-for="n in nodes" :key="n._id" :value="n._id">{{ nodeLabel(n._id) }}</a-select-option>
       </a-select>
       <a-input-number v-model:value="manual.price" placeholder="价格 ¥" :min="1" style="width: 110px" />
-      <a-button type="primary" size="small" @click="bindManual">绑定</a-button>
+      <a-tooltip title="按上面填的链接/编号/状况/节点, 手动把一条已有出品登记成记录 (扫描没列出来的出品用这个补绑)。">
+        <a-button type="primary" size="small" @click="bindManual">绑定</a-button>
+      </a-tooltip>
     </div>
 
     <template v-if="missing.length || revived.length">

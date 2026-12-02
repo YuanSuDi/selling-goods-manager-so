@@ -310,7 +310,9 @@
           <span v-if="stockAge(g)" class="age">({{ stockAge(g) }} 更新)</span>
         </span>
         <span class="live-n">在售 {{ liveCount(g) }} 条</span>
-        <a-button size="small" @click="openMultiList(g)">上架到其他账号</a-button>
+        <a-tooltip title="把这组 (编号+状况) 已有的出品复制发布到其他账号, 每个账号生成一条新记录; 某账号已有在售时会跳过它。模板取该平台的第一条在售出品。">
+          <a-button size="small" @click="openMultiList(g)">上架到其他账号</a-button>
+        </a-tooltip>
         <span class="pricebox">
           <a-input-number
             v-model:value="priceInputs[g.key]"
@@ -319,15 +321,17 @@
             size="small"
             style="width: 110px"
           />
-          <a-popconfirm
-            :title="`把这个商品的 ${liveCount(g)} 条在售出品都改成 ¥${priceInputs[g.key]}? (Yahoo 有入札的改不了, 会报错)`"
-            ok-text="改价"
-            cancel-text="取消"
-            :disabled="!priceInputs[g.key]"
-            @confirm="changeGroupPrice(g)"
-          >
-            <a-button size="small" :disabled="!priceInputs[g.key]">一键改价</a-button>
-          </a-popconfirm>
+          <a-tooltip title="把这组所有在售出品的价格改成左边输入的价格, 逐条去平台执行; 雅虎有入札的改不了, 会报错留在记录上。">
+            <a-popconfirm
+              :title="`把这个商品的 ${liveCount(g)} 条在售出品都改成 ¥${priceInputs[g.key]}? (Yahoo 有入札的改不了, 会报错)`"
+              ok-text="改价"
+              cancel-text="取消"
+              :disabled="!priceInputs[g.key]"
+              @confirm="changeGroupPrice(g)"
+            >
+              <a-button size="small" :disabled="!priceInputs[g.key]">一键改价</a-button>
+            </a-popconfirm>
+          </a-tooltip>
         </span>
       </div>
 
@@ -384,57 +388,79 @@
         </a-table-column>
         <a-table-column title="自动补货" :width="86">
           <template #default="{ record }">
-            <a-switch
-              :checked="!!record.auto_restock"
-              size="small"
-              @change="(v) => saveListingFlags({ id: record._id, auto_restock: v })"
-            />
+            <a-tooltip title="开: 这条出品卖出后, 程序自动复制补货一条新的 (库存以文档为准)。">
+              <a-switch
+                :checked="!!record.auto_restock"
+                size="small"
+                @change="(v) => saveListingFlags({ id: record._id, auto_restock: v })"
+              />
+            </a-tooltip>
           </template>
         </a-table-column>
         <a-table-column title="自动下架" :width="86">
           <template #default="{ record }">
-            <a-switch
-              :checked="!!record.auto_delist"
-              size="small"
-              @change="(v) => saveListingFlags({ id: record._id, auto_delist: v })"
-            />
+            <a-tooltip title="开: 卖出扣减库存后, 在售条数超过文档库存时, 程序自动下架多余的出品 (保留最新的一条)。">
+              <a-switch
+                :checked="!!record.auto_delist"
+                size="small"
+                @change="(v) => saveListingFlags({ id: record._id, auto_delist: v })"
+              />
+            </a-tooltip>
           </template>
         </a-table-column>
         <a-table-column title="操作">
           <template #default="{ record }">
             <a-space size="small">
-              <a-button size="small" @click="openEdit(record)">编辑</a-button>
-              <a-button
+              <a-tooltip title="修改这条记录的编号、状况、平台、出品链接、节点、状态、价格。注意: 改编号或状况会解除它与文档行的绑定, 需要重新定位。">
+                <a-button size="small" @click="openEdit(record)">编辑</a-button>
+              </a-tooltip>
+              <a-tooltip
                 v-if="record.listing_state === 'live'"
-                size="small"
-                danger
-                @click="delistListingNow(record._id)"
-              >下架</a-button>
-              <a-button
-                v-if="record.listing_state !== 'live' || (record.platform === 'mercari' && record.listing_id)"
-                size="small"
-                title="平台上已下架、这里还显示出品中时也能用: 程序会先去平台核对, 真在售就什么都不动"
-                @click="relistListingNow(record._id)"
-              >再上架</a-button>
-              <a-button
-                v-if="record.listing_state === 'sold' || record.listing_state === 'unlisted'"
-                size="small"
-                @click="relistListing(record._id)"
-              >补货出品</a-button>
-              <a-button
-                v-if="record.listing_url"
-                size="small"
-                title="以这条出品为模板, 复制发布到勾选的账号 (含本账号), 每个目标生成一条新记录"
-                @click="openCopy(record)"
-              >复制出品</a-button>
-              <a-popconfirm
-                title="删除这条出品记录? (只删记录, 不动平台上的出品, 也不动文档)"
-                ok-text="删除"
-                cancel-text="取消"
-                @confirm="deleteListingById(record._id)"
+                title="把平台上的这条出品下架: 煤炉是暂停 (保留出品, 之后可再上架恢复); 雅虎是取消出品 (不可恢复)。只动平台, 记录保留。"
               >
-                <a-button size="small" type="text" danger>删除记录</a-button>
-              </a-popconfirm>
+                <a-button
+                  size="small"
+                  danger
+                  @click="delistListingNow(record._id)"
+                >下架</a-button>
+              </a-tooltip>
+              <a-tooltip
+                v-if="record.listing_state !== 'live' || (record.platform === 'mercari' && record.listing_id)"
+                title="把这条出品重新上架: 暂停的是原地恢复, 出品 ID 不变。平台上已下架、这里还显示出品中时也能用——程序会先去平台核对, 真在售就什么都不动。"
+              >
+                <a-button
+                  size="small"
+                  @click="relistListingNow(record._id)"
+                >再上架</a-button>
+              </a-tooltip>
+              <a-tooltip
+                v-if="record.listing_state === 'sold' || record.listing_state === 'unlisted'"
+                title="这条出品已经结束 (已售/未出品) 时用: 复制它生成一条新出品, 新 ID 回填到这条记录上, 继续卖同款补货。"
+              >
+                <a-button
+                  size="small"
+                  @click="relistListing(record._id)"
+                >补货出品</a-button>
+              </a-tooltip>
+              <a-tooltip
+                v-if="record.listing_url"
+                title="以这条出品为模板, 另外复制发布到勾选的账号 (包括本账号), 每个目标生成一条新记录; 这条记录本身不变。"
+              >
+                <a-button
+                  size="small"
+                  @click="openCopy(record)"
+                >复制出品</a-button>
+              </a-tooltip>
+              <a-tooltip title="只删除这条记录: 不动平台上的出品, 也不动文档库存。">
+                <a-popconfirm
+                  title="删除这条出品记录? (只删记录, 不动平台上的出品, 也不动文档)"
+                  ok-text="删除"
+                  cancel-text="取消"
+                  @confirm="deleteListingById(record._id)"
+                >
+                  <a-button size="small" type="text" danger>删除记录</a-button>
+                </a-popconfirm>
+              </a-tooltip>
             </a-space>
             <div v-if="record.error" class="err">{{ record.error }}</div>
           </template>
