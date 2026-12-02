@@ -194,6 +194,10 @@ function registerInventoryIpc(ctx) {
   // 手動再上架（テスト・即時実行用）: 「補充出品」と違い在庫ゲートを
   // 通さない。Mercari の一時停止中レコードは「再開」タスク、それ以外
   // （販売済・未出品など）は通常の再出品タスクを作る。
+  // Mercari は「出品中」表示のレコードにも再開タスクを許す: プラットフォーム
+  // 側で一時停止されたのにレコード状態が追いついていないケース用。
+  // 再開タスクは編集ページで実状態を確認するので、出品中なら
+  // 「既に出品中でした」で無事終了し、停止中なら再開する。
   ipcMain.on('listing_relist_now', async (e, data) => {
     try {
       const record = ctx.inventory ? await ctx.inventory.getListing((data || {}).id) : null
@@ -201,7 +205,11 @@ function registerInventoryIpc(ctx) {
         e.sender.send('listing_result', { ok: false, error: 'レコードが見つかりません。' })
         return
       }
-      if (record.platform === 'mercari' && record.listing_state === 'paused' && record.listing_id) {
+      if (
+        record.platform === 'mercari' &&
+        (record.listing_state === 'paused' || record.listing_state === 'live') &&
+        record.listing_id
+      ) {
         if (!ctx.managerServer) throw new Error('連携サーバが起動していません')
         for (const t of ctx.managerServer.tasks.values()) {
           if (

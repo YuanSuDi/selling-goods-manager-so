@@ -368,8 +368,9 @@
                 @click="delistListingNow(record._id)"
               >下架</a-button>
               <a-button
-                v-if="record.listing_state !== 'live'"
+                v-if="record.listing_state !== 'live' || (record.platform === 'mercari' && record.listing_id)"
                 size="small"
+                title="平台上已下架、这里还显示出品中时也能用: 程序会先去平台核对, 真在售就什么都不动"
                 @click="relistListingNow(record._id)"
               >再上架</a-button>
               <a-button
