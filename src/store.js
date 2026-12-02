@@ -219,6 +219,19 @@ ipc.on('so_price_result', (e, result) => {
     showError((result && result.error) || '改价任务创建失败')
   }
 })
+export const soCopyListing = (payload) => ipc.send('so_copy_listing', payload)
+ipc.on('so_copy_listing_result', (e, result) => {
+  if (result && result.ok) {
+    showSuccess(
+      '已创建 ' + (result.created || 0) + ' 个复制上架任务' +
+      (result.skipped && result.skipped.length ? '。跳过: ' + result.skipped.join('; ') : '') +
+      '。各浏览器会依次执行。'
+    )
+  } else {
+    showError((result && result.error) || '复制任务创建失败')
+  }
+})
+
 export const soMultiList = (payload) => ipc.send('so_multi_list', payload)
 ipc.on('so_multi_list_result', (e, result) => {
   if (result && result.ok) {

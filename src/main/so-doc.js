@@ -990,6 +990,66 @@ function registerSoIpc(ctx, soDoc) {
     }
   })
 
+  // 复制出品 (单条记录): 以指定记录为模板, 复制到勾选的节点 (含模板
+  // 自己的账号), 每个目标生成一条新记录 + copyMode relist 任务。
+  // 与 so_multi_list 的区别: 模板是确定的这一条 (在售/已售都可),
+  // 目标账号已有在售也不跳过, 永远新建记录不复用。
+  ipcMain.on('so_copy_listing', async (e, data) => {
+    const reply = (p) => e.sender.send('so_copy_listing_result', p)
+    try {
+      if (!ctx.managerServer) throw new Error('連携サーバが起動していません')
+      const code = String((data && data.code) || '').trim()
+      const recordId = String((data && data.record_id) || '')
+      const nodeIds = Array.isArray(data && data.node_ids) ? data.node_ids.map(String).filter(Boolean) : []
+      if (!code || !recordId) return reply({ ok: false, error: '参数不完整' })
+      if (!nodeIds.length) return reply({ ok: false, error: '没有选择账号' })
+      const groupRecords = await ctx.inventory.listListings(code)
+      const source = groupRecords.find((r) => r._id === recordId)
+      if (!source) return reply({ ok: false, error: '模板记录不存在' })
+      if (!source.listing_url) return reply({ ok: false, error: '模板记录没有出品链接, 无法复制' })
+      const platform = source.platform === 'yahoo' ? 'yahoo' : 'mercari'
+      let created = 0
+      const skipped = []
+      for (const nodeId of nodeIds) {
+        const saved = await ctx.inventory.createUnlistedRecord({
+          product_no: code,
+          condition_id: source.condition_id,
+          platform,
+          node_id: nodeId,
+          auto_restock: !!source.auto_restock,
+          auto_delist: !!source.auto_delist,
+          price: source.price != null && Number(source.price) > 0 ? Math.round(Number(source.price)) : null,
+        })
+        if (!saved.ok) { skipped.push(nodeId + ': ' + (saved.error || '记录创建失败')); continue }
+        const record = saved.listing
+        try {
+          await soDoc.locateRecord(record)
+        } catch (err) {
+          soDoc.addLocatePending(record, String((err && err.message) || err))
+        }
+        ctx.managerServer.addTask({
+          product_no: code,
+          platform,
+          type: 'relist',
+          itemUrl: source.listing_url,
+          autoSubmit: true,
+          copyMode: true,
+          trigger: 'so-copy-listing',
+          condition_id: source.condition_id,
+          listing_id: record._id,
+          node_id: nodeId,
+        })
+        created += 1
+      }
+      ctx.sendTaskList()
+      if (ctx.sendInventoryMeta) ctx.sendInventoryMeta()
+      soDoc.sendState()
+      reply({ ok: true, created, skipped })
+    } catch (err) {
+      reply({ ok: false, error: String((err && err.message) || err) })
+    }
+  })
+
   ipcMain.on('so_condmap_set', (e, data) => {
     soDoc.setCondMap((data && data.map) || {})
     e.sender.send('so_result', { ok: true, action: 'condmap-set' })

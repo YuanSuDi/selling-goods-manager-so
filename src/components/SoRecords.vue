@@ -6,7 +6,7 @@
     listings, conditions, conditionName, nodes, nodeLabel, platformName, urlClick,
     docStockOf, saveListingFlags, setListingState, deleteListingById,
     relistListing, delistListingNow, relistListingNow, soState, fmtLocal,
-    soUpdateRecord, showError, soPriceChange, soMultiList,
+    soUpdateRecord, showError, soPriceChange, soMultiList, soCopyListing,
   } from '../store';
 
   const keyword = ref('');
@@ -230,6 +230,31 @@
     });
     mlOpen.value = false;
   };
+
+  // ---- 复制出品 (单条记录): 这条出品为模板, 复制到勾选节点 (含本账号),
+  // 每个目标生成一条新记录。与「上架到其他账号」的区别: 模板就是这一条,
+  // 在售/已售都能当模板, 目标账号已有在售也不拦。
+  const cpOpen = ref(false);
+  const cpRecord = ref(null);
+  const cpChecked = ref({});
+  const openCopy = (record) => {
+    cpRecord.value = record;
+    cpChecked.value = {};
+    cpOpen.value = true;
+  };
+  const cpNodeIds = computed(() =>
+    Object.keys(cpChecked.value).filter((k) => cpChecked.value[k])
+  );
+  const confirmCopy = () => {
+    if (!cpRecord.value) return;
+    if (!cpNodeIds.value.length) return showError('先勾选要复制到的账号');
+    soCopyListing({
+      code: cpRecord.value.product_no,
+      record_id: cpRecord.value._id,
+      node_ids: cpNodeIds.value,
+    });
+    cpOpen.value = false;
+  };
 </script>
 
 <template>
@@ -396,6 +421,12 @@
                 size="small"
                 @click="relistListing(record._id)"
               >补货出品</a-button>
+              <a-button
+                v-if="record.listing_url"
+                size="small"
+                title="以这条出品为模板, 复制发布到勾选的账号 (含本账号), 每个目标生成一条新记录"
+                @click="openCopy(record)"
+              >复制出品</a-button>
               <a-popconfirm
                 title="删除这条出品记录? (只删记录, 不动平台上的出品, 也不动文档)"
                 ok-text="删除"
@@ -479,6 +510,33 @@
           </template>
         </div>
         <a-alert v-if="mlStockWarn" type="warning" show-icon :message="mlStockWarn" />
+      </div>
+    </a-modal>
+
+    <a-modal
+      v-model:open="cpOpen"
+      title="复制出品"
+      ok-text="开始复制"
+      cancel-text="取消"
+      :ok-button-props="{ disabled: !cpNodeIds.length }"
+      @ok="confirmCopy"
+    >
+      <div v-if="cpRecord">
+        <div class="ml-head">
+          <span class="code">{{ cpRecord.product_no }}</span>
+          <a-tag color="purple">{{ conditionName(cpRecord.condition_id) }}</a-tag>
+          <span class="hint">模板出品: {{ cpRecord.listing_id }} ({{ platformName(cpRecord.platform) }} / {{ nodeLabel(cpRecord.node_id) }})。复制它的标题/图片/说明, 发布到勾选的账号, 每个目标生成一条新记录。每个账号要保持对应浏览器登录。</span>
+        </div>
+        <div class="ml-nodes">
+          <a-checkbox
+            v-for="n in nodes"
+            :key="n._id"
+            :checked="!!cpChecked[n._id]"
+            @change="(e) => (cpChecked[n._id] = e.target.checked)"
+          >
+            {{ nodeLabel(n._id) }}<span v-if="cpRecord.node_id === n._id" class="hint"> (本账号, 同一商品会多一条在售)</span>
+          </a-checkbox>
+        </div>
       </div>
     </a-modal>
 
