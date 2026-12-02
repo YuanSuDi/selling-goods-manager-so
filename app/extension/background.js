@@ -3096,8 +3096,12 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
     } catch (e) {}
     return -1;
   }
-  // 編集導線: 商品ページの「出品を編集」系リンクを踏む。
-  const editClicked = await chrome.scripting
+  // 編集導線: 商品ページの編集リンクを踏む。実際のラベルは
+  // 「オークションの編集」 (下架の「オークションの取り消し」と同系)。
+  // 初版は「出品を編集」系だけ探して実機で空振りした (2026-12-02)。
+  // 見つからない場合はページ上のリンク/ボタン文言を診断として
+  // エラーに含め、次回は実物に合わせて直せるようにする。
+  const editRes = await chrome.scripting
     .executeScript({
       target: { tabId },
       func: () => {
@@ -3105,19 +3109,29 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
           const s = getComputedStyle(el);
           return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
         };
-        const cands = Array.from(document.querySelectorAll("a, button")).filter(visible);
+        const cands = Array.from(document.querySelectorAll('a, button, [role="button"]')).filter(visible);
         const hit = cands.find((el) => {
           const t = String(el.innerText || "").replace(/\s+/g, " ").trim();
-          return /出品を編集|この出品を編集|出品の編集/.test(t);
+          return /オークションの編集|出品を編集|この出品を編集|出品の編集/.test(t);
         });
-        if (!hit) return false;
-        hit.click();
-        return true;
+        if (hit) {
+          hit.click();
+          return { clicked: true, diag: "" };
+        }
+        const texts = cands
+          .map((el) => String(el.innerText || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean);
+        return { clicked: false, diag: texts.slice(0, 40).join(" | ").slice(0, 600) };
       },
     })
-    .then((r) => !!(r[0] && r[0].result))
-    .catch(() => false);
-  if (!editClicked) throw new Error("商品ページで編集リンクが見つかりませんでした");
+    .then((r) => (r[0] && r[0].result) || { clicked: false, diag: "" })
+    .catch(() => ({ clicked: false, diag: "" }));
+  if (!editRes.clicked) {
+    throw new Error(
+      "商品ページで編集リンクが見つかりませんでした。ページ上のリンク: " +
+        (editRes.diag || "(なし)")
+    );
+  }
   await waitForTabComplete(tabId, 45000).catch(() => {});
   await remoteSleep(2000);
   // 価格欄: 行ラベルに「開始価格」「即決価格」を含む行の input を探す。
