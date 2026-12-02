@@ -98,6 +98,19 @@
     }))
     .filter((g) => g.records.length));
 
+  // 分组翻页: 一页 10 组 (编号×状况)。筛选/搜索变化时回到第 1 页;
+  // 组数减少导致页码越界时钳到最后一页。
+  const GROUP_PAGE_SIZE = 10;
+  const groupPage = ref(1);
+  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter], () => {
+    groupPage.value = 1;
+  });
+  const pagedGroups = computed(() => {
+    const maxPage = Math.max(1, Math.ceil(displayGroups.value.length / GROUP_PAGE_SIZE));
+    const p = Math.min(groupPage.value, maxPage);
+    return displayGroups.value.slice((p - 1) * GROUP_PAGE_SIZE, p * GROUP_PAGE_SIZE);
+  });
+
   // ---- 编辑记录: 绑定后也能改 (卖出实际情况有出入时订正) ----
   const editOpen = ref(false);
   const editForm = reactive({
@@ -261,7 +274,7 @@
     <a-empty v-if="!listings.length" description="还没有出品记录。先到「待绑定」扫描并绑定在售出品。" />
     <a-empty v-else-if="!displayGroups.length" description="没有符合筛选的记录。" />
 
-    <div v-for="g in displayGroups" :key="g.key" class="group">
+    <div v-for="g in pagedGroups" :key="g.key" class="group">
       <div class="group-head">
         <span class="code">{{ g.code }}</span>
         <a-tag color="purple">{{ conditionName(g.condId) }}</a-tag>
@@ -397,6 +410,15 @@
         </a-table-column>
       </a-table>
     </div>
+
+    <a-pagination
+      v-if="displayGroups.length > 10"
+      v-model:current="groupPage"
+      :total="displayGroups.length"
+      :page-size="10"
+      size="small"
+      style="margin: 4px 0 12px"
+    />
 
     <div class="conds">
       <span class="conds-title">状况字典:</span>
