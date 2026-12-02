@@ -3169,7 +3169,11 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
   }
   await waitForTabComplete(tabId, 45000).catch(() => {});
   await remoteSleep(2000);
-  // 価格欄: 行ラベルに「開始価格」「即決価格」を含む行の input を探す。
+  // 価格欄: 実機の編集画面 (updateauction) を確認したところ (2026-12-02)、
+  // 「開始価格」「即決価格」の欄は無く、価格欄は現在価格ラベルの
+  // input[name="BidOrBuyPrice"] 一つだけだった。まずそれを探し、
+  // 無い場合だけ行ラベル方式 (開始価格/即決価格) にフォールバックする。
+  // どちらも無ければ input 名一覧を診断としてエラーに含める。
   const setRes = await chrome.scripting
     .executeScript({
       target: { tabId },
@@ -3189,6 +3193,12 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
           input.dispatchEvent(new Event("change", { bubbles: true }));
           input.dispatchEvent(new Event("blur", { bubbles: true }));
         };
+        const main = document.querySelector('input[name="BidOrBuyPrice"]');
+        if (main && visible(main)) {
+          if (main.disabled || main.readOnly) return { found: true, disabled: true };
+          setVal(main);
+          return { found: true, disabled: false, via: "BidOrBuyPrice", startValue: main.value, buyoutSet: false };
+        }
         const rows = Array.from(document.querySelectorAll("tr, li, div, section"));
         const findByLabel = (label) => {
           for (const row of rows) {
@@ -3200,36 +3210,50 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
           return null;
         };
         const start = findByLabel("開始価格");
-        if (!start) return { found: false };
-        if (start.disabled || start.readOnly) return { found: true, disabled: true };
-        setVal(start);
-        const buyout = findByLabel("即決価格");
-        let buyoutSet = false;
-        if (buyout && !buyout.disabled && !buyout.readOnly) {
-          setVal(buyout);
-          buyoutSet = true;
+        if (start) {
+          if (start.disabled || start.readOnly) return { found: true, disabled: true };
+          setVal(start);
+          const buyout = findByLabel("即決価格");
+          let buyoutSet = false;
+          if (buyout && !buyout.disabled && !buyout.readOnly) {
+            setVal(buyout);
+            buyoutSet = true;
+          }
+          return {
+            found: true,
+            disabled: false,
+            via: "label",
+            startValue: start.value,
+            buyoutSet,
+          };
         }
-        return {
-          found: true,
-          disabled: false,
-          startValue: start.value,
-          buyoutSet,
-        };
+        const names = Array.from(document.querySelectorAll("input"))
+          .filter(visible)
+          .map((i) => i.name || i.id || i.type)
+          .filter(Boolean);
+        return { found: false, diag: names.slice(0, 40).join(" | ").slice(0, 600) };
       },
     })
     .then((r) => r[0] && r[0].result)
     .catch(() => null);
-  if (!setRes || !setRes.found) throw new Error("編集ページで開始価格の欄が見つかりませんでした");
+  if (!setRes || !setRes.found) {
+    throw new Error(
+      "編集ページで価格欄が見つかりませんでした。ページ上の入力欄: " +
+        ((setRes && setRes.diag) || "(なし)")
+    );
+  }
   if (setRes.disabled) throw new Error("価格欄が編集できませんでした (入札ありの可能性)");
   if (Number(String(setRes.startValue).replace(/[^\d]/g, "")) !== price) {
-    throw new Error("開始価格への入力を確認できませんでした: " + setRes.startValue);
+    throw new Error("価格への入力を確認できませんでした: " + setRes.startValue);
   }
-  // 送信: 「変更する/出品する」系 → 確認画面があればもう一度押す。
-  const clickSubmit = async () => {
+  // 送信: 実機の編集画面の主ボタンは「確認する」で、押すと
+  // 入力内容確認ページへ進み、そこで確定ボタンをもう一度押す。
+  const clickNamedButton = async (labels) => {
     return await chrome.scripting
       .executeScript({
         target: { tabId },
-        func: () => {
+        args: [labels],
+        func: (wanted) => {
           const visible = (el) => {
             const s = getComputedStyle(el);
             return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
@@ -3239,27 +3263,62 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
           ).filter(visible);
           const hit = btns.find((b) => {
             const t = String(b.innerText || b.value || "").replace(/\s+/g, " ").trim();
-            return /^(変更する|出品する|変更を確認する|更新する)$/.test(t);
+            return wanted.includes(t);
           });
-          if (!hit || hit.disabled) return false;
+          if (!hit || hit.disabled) return "";
+          const t = String(hit.innerText || hit.value || "").replace(/\s+/g, " ").trim();
           hit.click();
-          return true;
+          return t;
         },
       })
-      .then((r) => !!(r[0] && r[0].result))
-      .catch(() => false);
+      .then((r) => (r[0] && r[0].result) || "")
+      .catch(() => "");
   };
-  if (!(await clickSubmit())) throw new Error("編集ページで送信ボタンが見つかりませんでした");
+  const firstClicked = await clickNamedButton(["確認する", "変更する", "出品する", "更新する", "変更を確認する"]);
+  if (!firstClicked) throw new Error("編集ページで送信ボタン (確認する等) が見つかりませんでした");
   await waitForTabComplete(tabId, 45000).catch(() => {});
   await remoteSleep(2000);
-  await clickSubmit().catch(() => false); // 確認画面がある場合のみ効く
-  await waitForTabComplete(tabId, 45000).catch(() => {});
-  await remoteSleep(1500);
+  // 確認ページの確定ボタンを押す (完了表示があれば押さない)。
+  const pageState = async () =>
+    await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        func: () => {
+          const bodyText = String(document.body && document.body.innerText || "");
+          const done = /変更が完了|編集が完了|変更しました|完了しました/.test(bodyText);
+          const visible = (el) => {
+            const s = getComputedStyle(el);
+            return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+          };
+          const texts = Array.from(document.querySelectorAll('button, input[type="submit"], a'))
+            .filter(visible)
+            .map((b) => String(b.innerText || b.value || "").replace(/\s+/g, " ").trim())
+            .filter(Boolean);
+          return { done, texts: texts.slice(0, 40) };
+        },
+      })
+      .then((r) => (r[0] && r[0].result) || { done: false, texts: [] })
+      .catch(() => ({ done: false, texts: [] }));
+  let st = await pageState();
+  if (!st.done) {
+    const second = await clickNamedButton(["変更する", "出品する", "更新する", "変更を確定する", "上記の内容で変更する"]);
+    if (second) {
+      await waitForTabComplete(tabId, 45000).catch(() => {});
+      await remoteSleep(2000);
+      st = await pageState();
+    }
+  }
+  if (!st.done) {
+    // 完了表示が無くても価格検証で成否を判定する。ただし確認ページに
+    // 取り残されている場合は検証が旧価格を拾うので、状況を添える。
+    st = await pageState();
+  }
   // 検証: 商品ページの現在価格 (入札 0 件なら開始価格) が新価格と一致。
+  // JSON-LD で読めなければ編集ページの価格欄の値で確かめる。
   await chrome.tabs.update(tabId, { url: task.itemUrl, active: true });
   await waitForTabComplete(tabId, 45000);
   await remoteSleep(2000);
-  const actual = await chrome.scripting
+  let actual = await chrome.scripting
     .executeScript({
       target: { tabId },
       func: () => {
@@ -3276,7 +3335,31 @@ async function runYahooPriceChange(cfg, task, price, postResult) {
     .then((r) => (r[0] ? r[0].result : null))
     .catch(() => null);
   if (actual !== price) {
-    throw new Error("改价後の価格を確認できませんでした (商品ページ: " + actual + ")");
+    await chrome.tabs.update(tabId, {
+      url: "https://auctions.yahoo.co.jp/sell/jp/show/updateauction?aID=" + encodeURIComponent(itemId),
+      active: true,
+    });
+    await waitForTabComplete(tabId, 45000).catch(() => {});
+    await remoteSleep(1500);
+    const fieldVal = await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        func: () => {
+          const input = document.querySelector('input[name="BidOrBuyPrice"]');
+          return input ? input.value : null;
+        },
+      })
+      .then((r) => (r[0] ? r[0].result : null))
+      .catch(() => null);
+    if (fieldVal != null && Number(String(fieldVal).replace(/[^\d]/g, "")) === price) {
+      actual = price;
+    }
+  }
+  if (actual !== price) {
+    throw new Error(
+      "改价後の価格を確認できませんでした (商品ページ: " + actual + " / 確認ページ残留の可能性: " +
+        (st.done ? "なし" : "あり") + ")"
+    );
   }
   await postResult(true, "价格已改成 ¥" + price.toLocaleString("ja-JP"));
   return tabId;
