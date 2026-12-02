@@ -2918,6 +2918,28 @@ async function readDescriptionTexts(tabId) {
             }
           }
         } catch (e) {}
+        if (!condition) {
+          try {
+            // Mercari の現行レイアウト (2026-12-02 実機確認): 「商品の状態」は
+            // h3 見出しで、値は要素ではなく直後のテキスト行にあるため、
+            // 上の要素ベースの探索では拾えない。本文テキストを次の
+            // 見出しラベルまでの区間で切り、最初の行を値とする。
+            const bodyText = String((document.body && document.body.innerText) || "");
+            const start = bodyText.indexOf("商品の状態");
+            if (start >= 0) {
+              const rest = bodyText.slice(start + "商品の状態".length);
+              const stopAt = rest.search(
+                /配送料の負担|配送の方法|発送元の地域|発送までの日数|カテゴリー|商品の説明/
+              );
+              const seg = stopAt >= 0 ? rest.slice(0, stopAt) : rest.slice(0, 200);
+              const line = seg
+                .split(/\n/)
+                .map((s) => s.trim())
+                .filter(Boolean)[0];
+              if (line && line.length <= 60) condition = line;
+            }
+          } catch (e) {}
+        }
         // 価格: バインド時にレコードへ保存するため、商品ページの
         // 現在価格も一緒に拾う (読めなければ null)。
         let price = null;
@@ -2981,6 +3003,18 @@ async function readDescriptionTexts(tabId) {
               const row = hit.closest("li, tr, div, dl") || hit.parentElement;
               if (row) price = parseAmt(row.textContent.replace(/入札|送料|税/g, ""));
             }
+          }
+          if (price == null) {
+            // 「¥8,200」だけを持つ末端要素 (商品ページの主価格表示)。
+            const leaves = Array.from(
+              document.querySelectorAll("span, p, div, strong")
+            );
+            const hit = leaves.find(
+              (el) =>
+                el.children.length === 0 &&
+                /^¥[\d,]+$/.test(String(el.textContent || "").trim())
+            );
+            if (hit) price = parseAmt(hit.textContent);
           }
         }
         return { texts, condition, price };
