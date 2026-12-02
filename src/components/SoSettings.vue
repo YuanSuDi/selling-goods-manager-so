@@ -3,7 +3,7 @@
   // 库存只能在文档里改, 这里没有任何库存设置项。
   import { computed, reactive, watch } from 'vue';
   import {
-    soState, soSaveSettings, conditions, saveCondition, deleteConditionById,
+    soState, soSaveSettings, soSetCondMap, conditions, saveCondition, deleteConditionById,
     showError, urlClick,
   } from '../store';
 
@@ -38,6 +38,26 @@
     });
     form.token = '';
     form.clearToken = false;
+  };
+
+  // 平台状况识别映射: 左边是 Mercari / Yahoo 商品页的状况标签,
+  // 右边选一个状况名, 绑定时自动预填 (可改)。'' = 不自动填。
+  const condLabels = computed(() => (soState.value && soState.value.condLabels) || []);
+  const condMapForm = reactive({});
+  watch(
+    () => soState.value && soState.value.condMap,
+    (m) => {
+      if (!m) return;
+      for (const label of condLabels.value) {
+        if (!(label in condMapForm)) condMapForm[label] = m[label] || '';
+      }
+    },
+    { immediate: true }
+  );
+  const saveCondMap = () => {
+    const map = {};
+    for (const label of condLabels.value) map[label] = condMapForm[label] || '';
+    soSetCondMap(map);
   };
 
   const newCondName = reactive({ value: '' });
@@ -90,6 +110,21 @@
 
       <a-button type="primary" @click="save">保存设置</a-button>
     </a-form>
+
+    <a-divider orientation="left">平台状况识别</a-divider>
+    <div class="hint" style="margin-bottom: 8px; max-width: 560px">
+      绑定出品时, 程序会读商品页标注的状况 (扫描编号时顺带读到), 按下表自动预填状况, 预填后仍可手改。
+      「没说明书」「只有本体」这类是配件情况, 从平台成色标签看不出来, 不会自动填。
+    </div>
+    <div v-for="label in condLabels" :key="label" class="cond-row">
+      <span style="width: 200px">{{ label }}</span>
+      <span>→</span>
+      <a-select v-model:value="condMapForm[label]" style="width: 200px" placeholder="不自动填">
+        <a-select-option value="">不自动填</a-select-option>
+        <a-select-option v-for="c in conditions" :key="c._id" :value="c.name">{{ c.name }}</a-select-option>
+      </a-select>
+    </div>
+    <a-button size="small" type="primary" @click="saveCondMap">保存映射</a-button>
 
     <a-divider orientation="left">状况字典</a-divider>
     <div class="hint" style="margin-bottom: 8px">

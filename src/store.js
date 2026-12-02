@@ -210,6 +210,7 @@ export const soIgnoreColumn = (data) => ipc.send('so_ignore_column', data)
 export const soPendingRetry = (id) => ipc.send('so_pending_retry', { id })
 export const soPendingDismiss = (id) => ipc.send('so_pending_dismiss', { id })
 export const soAckZero = (code, condId) => ipc.send('so_zero_ack', { code, condId })
+export const soSetCondMap = (map) => ipc.send('so_condmap_set', { map })
 export const soPriceChange = (recordIds, price) => ipc.send('so_price_change', { recordIds, price })
 ipc.on('so_price_result', (e, result) => {
   if (result && result.ok) {

@@ -6,7 +6,7 @@
   import {
     healthIssues, healthReport, startHealthScan, dismissHealthIssue,
     conditions, nodes, nodeLabel, platformName, urlClick,
-    soBind, showError, fmtLocal, codeResults, startCodeScan,
+    soBind, showError, fmtLocal, codeResults, startCodeScan, soState,
   } from '../store';
 
   const unclaimed = computed(() => healthIssues.value.filter((i) => i.kind === 'unclaimed'));
@@ -37,14 +37,29 @@
     return m ? m[0] : '';
   };
 
+  // 平台状况识别: 商品页状况标签 → 设置里的映射 → 状况字典。
+  // 映射值是状况名; 字典里没有这个名就不填 (安全失败)。
+  const condMap = computed(() => (soState.value && soState.value.condMap) || {});
+  const autoCondId = (issue) => {
+    const r = codeResults.value[issue.listingId];
+    const text = r && r.conditionText;
+    if (!text) return null;
+    const name = condMap.value[text];
+    if (!name) return null;
+    const c = conditions.value.find((x) => x.name === name);
+    return c ? c._id : null;
+  };
+
   const forms = reactive({});
   const formFor = (issue) => {
     if (!forms[issue.key]) {
+      // 状况不给默认值 (以前默认新品, 忘改就绑错库存桶)。预填只有
+      // 两个来源: 体检建议 (同编号已有记录的状况) 和平台状况识别映射。
+      const fromMap = autoCondId(issue);
       forms[issue.key] = {
         code: (issue.suggestion && issue.suggestion.product_no) || guessCode(issue.title),
-        // 状况不给默认值 (以前默认新品, 忘改就绑错库存桶)。只有体检
-        // 建议里带了状况 (来自同编号的已有记录) 才预填, 其余必须手选。
-        condId: issue.condition_id || (issue.suggestion && issue.suggestion.condition_id) || null,
+        condId: issue.condition_id || (issue.suggestion && issue.suggestion.condition_id) || fromMap,
+        condAuto: !issue.condition_id && !(issue.suggestion && issue.suggestion.condition_id) && !!fromMap,
         autoRestock: true,
         autoDelist: false,
       };
@@ -100,14 +115,21 @@
     if (!cr) return;
     for (const issue of unclaimed.value) {
       const r = cr[issue.listingId];
-      if (!r || !r.code) continue;
+      if (!r) continue;
       const f = formFor(issue);
-      const isAuto = !f.code || f.code === guessCode(issue.title) || f.code === (issue.product_no || '');
-      if (isAuto) f.code = r.code;
+      if (r.code) {
+        const isAuto = !f.code || f.code === guessCode(issue.title) || f.code === (issue.product_no || '');
+        if (isAuto) f.code = r.code;
+      }
+      // 状况还空着时, 按平台状况映射补填并打「自动识别」标记;
+      // 已经有值 (手选或建议) 的不覆盖。
+      if (!f.condId) {
+        const ac = autoCondId(issue);
+        if (ac) { f.condId = ac; f.condAuto = true; }
+      }
     }
   }, { deep: true });
-  // 扫描编号时顺带读到的商品页状况, 只作参考显示, 不自动替他选
-  // (他的状况是他自己的库存分级, 和平台展示口径可以不一样)。
+  // 商品页标注的状况原文, 灰字参考显示。
   const condHint = (issue) => {
     const r = codeResults.value[issue.listingId];
     return (r && r.conditionText) || '';
@@ -219,9 +241,15 @@
           placeholder="编号 (与文档一致, 如 ZA3 鞋垫)"
           style="width: 220px"
         />
-        <a-select v-model:value="formFor(issue).condId" placeholder="请选择状况" style="width: 150px">
+        <a-select
+          v-model:value="formFor(issue).condId"
+          placeholder="请选择状况"
+          style="width: 150px"
+          @change="formFor(issue).condAuto = false"
+        >
           <a-select-option v-for="c in conditions" :key="c._id" :value="c._id">{{ c.name }}</a-select-option>
         </a-select>
+        <a-tag v-if="formFor(issue).condAuto" color="blue">自动识别</a-tag>
         <span v-if="condHint(issue)" class="condhint">商品页状况: {{ condHint(issue) }}</span>
         <span class="sw">自动补货 <a-switch v-model:checked="formFor(issue).autoRestock" size="small" /></span>
         <span class="sw">自动下架 <a-switch v-model:checked="formFor(issue).autoDelist" size="small" /></span>
