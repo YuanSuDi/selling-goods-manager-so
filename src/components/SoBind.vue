@@ -5,7 +5,7 @@
   import { computed, reactive, ref, watch } from 'vue';
   import {
     healthIssues, healthReport, startHealthScan, dismissHealthIssue,
-    conditions, defaultCondition, nodes, nodeLabel, platformName, urlClick,
+    conditions, nodes, nodeLabel, platformName, urlClick,
     soBind, showError, fmtLocal, codeResults, startCodeScan,
   } from '../store';
 
@@ -42,7 +42,9 @@
     if (!forms[issue.key]) {
       forms[issue.key] = {
         code: (issue.suggestion && issue.suggestion.product_no) || guessCode(issue.title),
-        condId: defaultCondition.value ? defaultCondition.value._id : undefined,
+        // 状况不给默认值 (以前默认新品, 忘改就绑错库存桶)。只有体检
+        // 建议里带了状况 (来自同编号的已有记录) 才预填, 其余必须手选。
+        condId: issue.condition_id || (issue.suggestion && issue.suggestion.condition_id) || null,
         autoRestock: true,
         autoDelist: false,
       };
@@ -104,6 +106,12 @@
       if (isAuto) f.code = r.code;
     }
   }, { deep: true });
+  // 扫描编号时顺带读到的商品页状况, 只作参考显示, 不自动替他选
+  // (他的状况是他自己的库存分级, 和平台展示口径可以不一样)。
+  const condHint = (issue) => {
+    const r = codeResults.value[issue.listingId];
+    return (r && r.conditionText) || '';
+  };
   const scanNote = (issue) => {
     const r = codeResults.value[issue.listingId];
     if (!r || r.code) return '';
@@ -132,12 +140,19 @@
     const targets = unclaimed.value.filter((i) => selected.value.has(i.key));
     if (!targets.length) return showError('先勾选要绑定的出品');
     let ok = 0;
-    let skipped = 0;
+    let noCode = 0;
+    let noCond = 0;
     for (const issue of targets) {
-      if (tryBind(issue)) ok += 1; else skipped += 1;
+      const f = formFor(issue);
+      if (!f.code || !f.code.trim()) { noCode += 1; continue; }
+      if (!f.condId) { noCond += 1; continue; }
+      if (tryBind(issue)) ok += 1;
     }
     selected.value = new Set();
-    if (skipped) showError('已提交绑定 ' + ok + ' 条; ' + skipped + ' 条没填编号, 跳过了');
+    const parts = [];
+    if (noCode) parts.push('没填编号 ' + noCode + ' 条');
+    if (noCond) parts.push('没选状况 ' + noCond + ' 条');
+    if (parts.length) showError('已提交绑定 ' + ok + ' 条; 跳过: ' + parts.join(', '));
   };
 
   // 手动绑定 (粘贴链接)
@@ -185,7 +200,7 @@
         一键绑定选中 ({{ selected.size }})
       </a-button>
       <a-button size="small" :disabled="!selected.size" @click="scanSelected">扫描编号</a-button>
-      <span class="hint">每条用它自己那行填的编号/状况绑定; 没填编号的会跳过。扫描编号从商品说明末尾的「商品番号:」提取, 一次最多 50 条。</span>
+      <span class="hint">每条用它自己那行填的编号/状况绑定; 编号或状况没填的会跳过。扫描编号从商品说明末尾的「商品番号:」提取, 一次最多 50 条。</span>
     </div>
     <a-empty v-if="!unclaimed.length" description="没有未绑定的出品。先点上面的扫描。" />
     <div v-for="issue in pagedUnclaimed" :key="issue.key" class="issue">
@@ -204,9 +219,10 @@
           placeholder="编号 (与文档一致, 如 ZA3 鞋垫)"
           style="width: 220px"
         />
-        <a-select v-model:value="formFor(issue).condId" placeholder="状况" style="width: 150px">
+        <a-select v-model:value="formFor(issue).condId" placeholder="请选择状况" style="width: 150px">
           <a-select-option v-for="c in conditions" :key="c._id" :value="c._id">{{ c.name }}</a-select-option>
         </a-select>
+        <span v-if="condHint(issue)" class="condhint">商品页状况: {{ condHint(issue) }}</span>
         <span class="sw">自动补货 <a-switch v-model:checked="formFor(issue).autoRestock" size="small" /></span>
         <span class="sw">自动下架 <a-switch v-model:checked="formFor(issue).autoDelist" size="small" /></span>
         <a-button type="primary" size="small" @click="bindIssue(issue)">绑定</a-button>
@@ -272,6 +288,10 @@
 }
 .scannote {
   color: #d4380d;
+  font-size: 12px;
+}
+.condhint {
+  color: #8a919c;
   font-size: 12px;
 }
 .hint {

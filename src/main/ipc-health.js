@@ -79,7 +79,12 @@ async function applyCodeScanResult(ctx, task) {
   if (!report.codeResults) report.codeResults = {}
   for (const r of results) {
     const { code, candidates } = extractProductCode((r.texts || []).join('\n'))
-    report.codeResults[r.listingId] = { code, candidates, at: new Date().toISOString() }
+    report.codeResults[r.listingId] = {
+      code,
+      candidates,
+      conditionText: r.condition || null,
+      at: new Date().toISOString(),
+    }
   }
   report.updatedAt = new Date().toISOString()
   saveReport(ctx, report)

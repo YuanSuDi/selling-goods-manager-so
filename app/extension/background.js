@@ -2777,17 +2777,18 @@ async function executeCodeScanTask(cfg, task) {
     }
     const results = [];
     for (const item of items) {
-      const one = { listingId: item.listingId, texts: [] };
+      const one = { listingId: item.listingId, texts: [], condition: null };
       try {
         await chrome.tabs.update(tabId, { url: item.url });
         await waitForTabComplete(tabId, 30000);
         await remoteSleep(task.platform === "mercari" ? 1800 : 1200);
-        let texts = await readDescriptionTexts(tabId);
-        if (!texts.length) {
+        let got = await readDescriptionTexts(tabId);
+        if (!got.texts.length) {
           await remoteSleep(1500);
-          texts = await readDescriptionTexts(tabId);
+          got = await readDescriptionTexts(tabId);
         }
-        one.texts = texts;
+        one.texts = got.texts;
+        one.condition = got.condition;
       } catch (e) {
         one.error = String((e && e.message) || e);
       }
@@ -2816,9 +2817,10 @@ async function executeCodeScanTask(cfg, task) {
   }
 }
 
-// 商品ページの説明テキスト候補を集める。Mercari は data-testid、
-// Yahoo は状態 JSON の descriptionHtml が全文 (表示ブロックは要約で
-// 切れることがある)、保険に表示ブロックと JSON-LD も拾う。
+// 商品ページの説明テキスト候補と、ページ表示の商品状態を集める。
+// Mercari は data-testid、Yahoo は状態 JSON の descriptionHtml が全文
+// (表示ブロックは要約で切れることがある)、保険に表示ブロックと
+// JSON-LD も拾う。商品状態はバインド時の参考表示用 (自動では選ばない)。
 async function readDescriptionTexts(tabId) {
   const results = await chrome.scripting
     .executeScript({
@@ -2852,12 +2854,41 @@ async function readDescriptionTexts(tabId) {
             if (j && typeof j.description === "string") push(j.description);
           }
         } catch (e) {}
-        return texts;
+        let condition = null;
+        try {
+          const labels = ["商品の状態", "状態"];
+          const els = Array.from(
+            document.querySelectorAll("dt, th, span, div, p, li")
+          );
+          for (const label of labels) {
+            const hit = els.find(
+              (el) => (el.textContent || "").trim() === label && el.children.length === 0
+            );
+            if (!hit) continue;
+            const sib = hit.nextElementSibling;
+            if (sib && (sib.textContent || "").trim()) {
+              condition = sib.textContent.replace(/\s+/g, " ").trim().slice(0, 120);
+              break;
+            }
+            const row = hit.closest("li, tr, div");
+            if (row) {
+              const t = row.textContent.replace(label, "").replace(/\s+/g, " ").trim();
+              if (t && t.length <= 120) {
+                condition = t;
+                break;
+              }
+            }
+          }
+        } catch (e) {}
+        return { texts, condition };
       },
     })
     .catch(() => null);
   const data = results && results[0] && results[0].result;
-  return Array.isArray(data) ? data : [];
+  if (data && Array.isArray(data.texts)) {
+    return { texts: data.texts, condition: data.condition || null };
+  }
+  return { texts: [], condition: null };
 }
 
 // 改价タスク: 在售出品の価格を変更する。

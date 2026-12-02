@@ -99,7 +99,8 @@ function createManagerServer(options) {
       const texts = Array.isArray(r.texts)
         ? r.texts.slice(0, 4).map((t) => String(t || "").slice(0, 9000))
         : [];
-      results.push({ listingId, texts });
+      const condition = r.condition != null ? String(r.condition).slice(0, 120) : null;
+      results.push({ listingId, texts, condition });
     }
     return { results };
   }
