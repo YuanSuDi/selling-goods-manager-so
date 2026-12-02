@@ -51,6 +51,18 @@
     return c ? c._id : null;
   };
 
+  // 在售列表的行文本里本身就带价格 (煤炉列表行: 标题 ¥ 8,200 いいね数
+  // コメント数 更新时间)。扫描在售出品时整行都存进了 issue.title, 所以
+  // 价格不用再去商品页读一遍, 直接从行文本里取第一个 ¥ 金额
+  // (用户指定 2026-12-02)。雅虎的行文本 (标题链接) 不带价格, 取不到
+  // 就留空, 继续靠扫描编号从商品页读。
+  const titlePrice = (issue) => {
+    const m = String((issue && issue.title) || '').match(/¥\s*([\d,]+)/);
+    if (!m) return null;
+    const n = Number(m[1].replace(/,/g, ''));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+
   const forms = reactive({});
   const formFor = (issue) => {
     if (!forms[issue.key]) {
@@ -58,11 +70,16 @@
       // 两个来源: 体检建议 (同编号已有记录的状况) 和平台状况识别映射。
       const fromMap = autoCondId(issue);
       const scanned = codeResults.value[issue.listingId];
+      const tp = titlePrice(issue);
       forms[issue.key] = {
         code: (issue.suggestion && issue.suggestion.product_no) || guessCode(issue.title),
         condId: issue.condition_id || (issue.suggestion && issue.suggestion.condition_id) || fromMap,
         condAuto: !issue.condition_id && !(issue.suggestion && issue.suggestion.condition_id) && !!fromMap,
-        price: scanned && scanned.price ? scanned.price : undefined,
+        // 价格优先用扫描编号从商品页读到的; 没有就用在售列表行文本
+        // 里的价格 (priceFromTitle 标记: 之后扫描价回来可以覆盖它,
+        // 手改过就不再覆盖)。
+        price: scanned && scanned.price ? scanned.price : (tp != null ? tp : undefined),
+        priceFromTitle: !(scanned && scanned.price) && tp != null,
         autoRestock: true,
         autoDelist: false,
       };
@@ -131,8 +148,12 @@
         const ac = autoCondId(issue);
         if (ac) { f.condId = ac; f.condAuto = true; }
       }
-      // 价格还空着时用扫描到的商品页价格回填; 手填过的不覆盖。
-      if ((f.price == null || f.price === '') && r.price) f.price = r.price;
+      // 价格回填: 还空着、或只是列表行文本的预填价时, 用扫描到的
+      // 商品页价格覆盖; 手填过的不覆盖。
+      if (r.price && ((f.price == null || f.price === '') || f.priceFromTitle)) {
+        f.price = r.price;
+        f.priceFromTitle = false;
+      }
     }
   }, { deep: true });
   // 商品页标注的状况原文, 灰字参考显示。
@@ -284,7 +305,9 @@
           placeholder="价格 ¥"
           :min="1"
           style="width: 110px"
+          @change="formFor(issue).priceFromTitle = false"
         />
+        <a-tag v-if="formFor(issue).priceFromTitle" color="default">列表价</a-tag>
         <span class="sw">自动补货 <a-switch v-model:checked="formFor(issue).autoRestock" size="small" /></span>
         <span class="sw">自动下架 <a-switch v-model:checked="formFor(issue).autoDelist" size="small" /></span>
         <a-tooltip title="把这条在售出品登记成一条出品记录, 绑到左边填的编号+状况上; 之后它的卖出会被程序检测并扣文档库存。">
