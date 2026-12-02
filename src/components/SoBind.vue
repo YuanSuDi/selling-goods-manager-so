@@ -140,6 +140,19 @@
     const r = codeResults.value[issue.listingId];
     return (r && r.conditionText) || '';
   };
+  // 扫描诊断: 状况/价格没读到时, 把扩展在商品页上的实际探测结果
+  // 显示出来 (哪条路径命中/落空), 免得靠猜。
+  const diagText = (issue) => {
+    const r = codeResults.value[issue.listingId];
+    if (!r || !r.diag) return '';
+    const d = r.diag;
+    return '诊断: 状况=' + (d.cond || '?') +
+      (d.condLine ? '(' + d.condLine + ')' : '') +
+      ' 价格=' + (d.price || '?') +
+      ' nextdata=' + (d.nd ? '有' : '无') +
+      ' 候选=' + (d.cands != null ? d.cands : '?') +
+      ' 说明=' + (d.desc != null ? d.desc : '?');
+  };
   const scanNote = (issue) => {
     const r = codeResults.value[issue.listingId];
     if (!r || r.code) return '';
@@ -271,6 +284,7 @@
         <a-button type="primary" size="small" @click="bindIssue(issue)">绑定</a-button>
         <a-button size="small" type="text" @click="dismissHealthIssue(issue.key)">忽略</a-button>
         <span v-if="scanNote(issue)" class="scannote">{{ scanNote(issue) }}</span>
+        <span v-if="diagText(issue)" class="condhint">{{ diagText(issue) }}</span>
       </div>
     </div>
     <a-pagination

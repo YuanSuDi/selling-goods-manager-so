@@ -2827,6 +2827,7 @@ async function executeCodeScanTask(cfg, task) {
         one.texts = got.texts;
         one.condition = got.condition;
         one.price = got.price != null ? got.price : null;
+        one.diag = got.diag || null;
       } catch (e) {
         one.error = String((e && e.message) || e);
       }
@@ -2893,6 +2894,7 @@ async function readDescriptionTexts(tabId) {
           }
         } catch (e) {}
         let condition = null;
+        const diag = { desc: texts.length, cond: "none", condLine: "", price: "none", nd: false, cands: 0 };
         try {
           const labels = ["商品の状態", "状態"];
           const els = Array.from(
@@ -2906,6 +2908,7 @@ async function readDescriptionTexts(tabId) {
             const sib = hit.nextElementSibling;
             if (sib && (sib.textContent || "").trim()) {
               condition = sib.textContent.replace(/\s+/g, " ").trim().slice(0, 120);
+              diag.cond = "element";
               break;
             }
             const row = hit.closest("li, tr, div");
@@ -2913,6 +2916,7 @@ async function readDescriptionTexts(tabId) {
               const t = row.textContent.replace(label, "").replace(/\s+/g, " ").trim();
               if (t && t.length <= 120) {
                 condition = t;
+                diag.cond = "row";
                 break;
               }
             }
@@ -2924,19 +2928,43 @@ async function readDescriptionTexts(tabId) {
             // h3 見出しで、値は要素ではなく直後のテキスト行にあるため、
             // 上の要素ベースの探索では拾えない。本文テキストを次の
             // 見出しラベルまでの区間で切り、最初の行を値とする。
+            // ページ内に同名の文言が複数ある (バナー等) ため、全出現を
+            // 走査し、既知の状態ラベルで始まる行が取れた箇所を優先する。
             const bodyText = String((document.body && document.body.innerText) || "");
-            const start = bodyText.indexOf("商品の状態");
-            if (start >= 0) {
-              const rest = bodyText.slice(start + "商品の状態".length);
+            const KNOWN = [
+              "新品、未使用", "未使用に近い", "目立った傷や汚れなし",
+              "やや傷や汚れあり", "傷や汚れあり", "全体的に状態が悪い",
+              "未使用", "新品",
+            ];
+            let idx = 0;
+            let fallbackLine = "";
+            while (true) {
+              const at = bodyText.indexOf("商品の状態", idx);
+              if (at < 0) break;
+              const rest = bodyText.slice(at + "商品の状態".length);
               const stopAt = rest.search(
                 /配送料の負担|配送の方法|発送元の地域|発送までの日数|カテゴリー|商品の説明/
               );
               const seg = stopAt >= 0 ? rest.slice(0, stopAt) : rest.slice(0, 200);
-              const line = seg
-                .split(/\n/)
-                .map((s) => s.trim())
-                .filter(Boolean)[0];
-              if (line && line.length <= 60) condition = line;
+              const line =
+                seg
+                  .split(/\n/)
+                  .map((s) => s.trim())
+                  .filter(Boolean)[0] || "";
+              if (!fallbackLine && line) fallbackLine = line;
+              const known = KNOWN.find((k) => line === k || line.startsWith(k));
+              if (known) {
+                condition = known;
+                diag.cond = "slice";
+                diag.condLine = line.slice(0, 60);
+                break;
+              }
+              idx = at + "商品の状態".length;
+            }
+            if (!condition && fallbackLine && fallbackLine.length <= 60) {
+              condition = fallbackLine;
+              diag.cond = "slice-raw";
+              diag.condLine = fallbackLine.slice(0, 60);
             }
           } catch (e) {}
         }
@@ -2945,6 +2973,7 @@ async function readDescriptionTexts(tabId) {
         let price = null;
         try {
           const nd = document.getElementById("__NEXT_DATA__");
+          diag.nd = !!nd;
           if (nd && nd.textContent) {
             const json = JSON.parse(nd.textContent);
             const idm = location.pathname.match(/\/item\/(m\d+)/);
@@ -2964,9 +2993,11 @@ async function readDescriptionTexts(tabId) {
               for (const k of Object.keys(node)) walk(node[k], depth + 1);
             };
             walk(json, 0);
+            diag.cands = cands.length;
             const mine = cands.find((c) => c.id === wantId);
             if (mine) price = mine.price;
             else if (cands.length === 1) price = cands[0].price;
+            if (price != null) diag.price = "nextdata";
           }
         } catch (e) {}
         if (price == null) {
@@ -2978,6 +3009,7 @@ async function readDescriptionTexts(tabId) {
               const offers = Array.isArray(j.offers) ? j.offers[0] : j.offers;
               if (offers && offers.price != null) {
                 price = Number(offers.price);
+                diag.price = "jsonld";
                 break;
               }
             }
@@ -2989,7 +3021,10 @@ async function readDescriptionTexts(tabId) {
             return Number.isFinite(n) && n > 0 ? n : null;
           };
           const pEl = document.querySelector('[data-testid="price"]');
-          if (pEl) price = parseAmt(pEl.textContent);
+          if (pEl) {
+            price = parseAmt(pEl.textContent);
+            if (price != null) diag.price = "testid";
+          }
           if (price == null) {
             const els = Array.from(
               document.querySelectorAll("dt, th, span, div, p, li")
@@ -3001,7 +3036,10 @@ async function readDescriptionTexts(tabId) {
             );
             if (hit) {
               const row = hit.closest("li, tr, div, dl") || hit.parentElement;
-              if (row) price = parseAmt(row.textContent.replace(/入札|送料|税/g, ""));
+              if (row) {
+                price = parseAmt(row.textContent.replace(/入札|送料|税/g, ""));
+                if (price != null) diag.price = "label";
+              }
             }
           }
           if (price == null) {
@@ -3014,10 +3052,13 @@ async function readDescriptionTexts(tabId) {
                 el.children.length === 0 &&
                 /^¥[\d,]+$/.test(String(el.textContent || "").trim())
             );
-            if (hit) price = parseAmt(hit.textContent);
+            if (hit) {
+              price = parseAmt(hit.textContent);
+              if (price != null) diag.price = "leaf";
+            }
           }
         }
-        return { texts, condition, price };
+        return { texts, condition, price, diag };
       },
     })
     .catch(() => null);
@@ -3027,9 +3068,10 @@ async function readDescriptionTexts(tabId) {
       texts: data.texts,
       condition: data.condition || null,
       price: data.price != null && Number(data.price) > 0 ? Number(data.price) : null,
+      diag: data.diag || null,
     };
   }
-  return { texts: [], condition: null, price: null };
+  return { texts: [], condition: null, price: null, diag: null };
 }
 
 // 改价タスク: 在售出品の価格を変更する。
