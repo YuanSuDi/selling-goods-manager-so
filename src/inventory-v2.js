@@ -450,6 +450,18 @@ function createInventoryV2(dbs) {
     return { ok: true, node: Object.assign({}, node, { name: trimmed }) }
   }
 
+  // ノード移行: fromId 名義の出品レコードを全部 toId へ付け替える。
+  // 拡張の再ペアリング等でノード ID が変わったとき、旧ノードを
+  // 空にして削除できるようにするための受け皿 (2026-12-03)。
+  async function migrateNodeListings(fromId, toId) {
+    if (!fromId || !toId || fromId === toId) return { ok: false, error: '移行元と移行先が正しくありません。' }
+    const from = await findOne(nodesDb, { _id: fromId })
+    const to = await findOne(nodesDb, { _id: toId })
+    if (!from || !to) return { ok: false, error: 'ノードが見つかりません。' }
+    const moved = await update(listingsDb, { node_id: fromId }, { $set: { node_id: toId } }, { multi: true })
+    return { ok: true, moved }
+  }
+
   async function deleteNode(nodeId) {
     const node = await findOne(nodesDb, { _id: nodeId })
     if (!node) return { ok: false, error: 'ノードが見つかりません。' }
@@ -478,6 +490,7 @@ function createInventoryV2(dbs) {
     getNode,
     renameNode,
     deleteNode,
+    migrateNodeListings,
   }
 }
 

@@ -1,6 +1,6 @@
 <script setup>
   import { ref, reactive, watch } from 'vue';
-  import { mgrInfoFlag, mgrInfo, nodes, renameNode, deleteNodeById, saveExtDeployPaths, nodeOnline } from '../store';
+  import { mgrInfoFlag, mgrInfo, nodes, renameNode, deleteNodeById, saveExtDeployPaths, nodeOnline, migrateNode } from '../store';
 
   const extPathsText = ref('');
   const syncExtDraft = () => {
@@ -34,6 +34,13 @@
     if (delNodeTarget.value) deleteNodeById(delNodeTarget.value)
     delNodeTarget.value = null
   };
+  const migFrom = ref(null);
+  const migTo = ref(null);
+  const confirmMigrate = () => {
+    if (migFrom.value && migTo.value) migrateNode(migFrom.value, migTo.value)
+    migFrom.value = null
+    migTo.value = null
+  };
 </script>
 
 <template>
@@ -58,13 +65,25 @@
       <a-input v-model:value="nodeDrafts[n._id]" :placeholder="'無名（' + String(n._id).slice(0, 6) + '）'" style="flex: 1" />
       <span class="node-seen"><i class="seen-dot" :class="{ off: !nodeOnline(n) }"></i>{{ nodeOnline(n) ? '在线' : '离线' }} · 最終確認：{{ fmtSeen(n.lastSeenAt) }}</span>
       <a-button size="small" @click="renameNode(n._id, nodeDrafts[n._id])">保存</a-button>
+      <a-tooltip title="把这个节点名下的全部出品记录和待执行任务改绑到另一个节点。扩展重新配对后节点 ID 变了时用：迁完后旧节点就能删除。">
+        <a-button size="small" @click="migFrom = n._id; migTo = null">迁移</a-button>
+      </a-tooltip>
       <a-button size="small" danger @click="delNodeTarget = n._id">削除</a-button>
     </div>
     <div v-if="!nodes.length" style="color: #999;">接続したブラウザはまだありません。拡張機能が連携を有効にしてポーリングすると表示されます。</div>
   </a-modal>
 
   <a-modal :open="!!delNodeTarget" title="ノード削除確認" @ok="confirmDeleteNode" @cancel="delNodeTarget = null">
-    <p>このノードを削除してよろしいですか。（レコードが割り当てられているノードは削除できません）</p>
+    <p>このノードを削除してよろしいですか。（レコードが割り当てられているノードは削除できません。先に「迁移」でレコードを別ノードへ移してください）</p>
+  </a-modal>
+
+  <a-modal :open="!!migFrom" title="节点迁移" @ok="confirmMigrate" @cancel="migFrom = null" :ok-button-props="{ disabled: !migTo }">
+    <p>把该节点名下的<b>全部出品记录</b>和<b>待执行任务</b>改绑到目标节点。扩展重新配对后节点 ID 变了时用这个：迁完后旧节点没有记录，就可以删除了。</p>
+    <a-select v-model:value="migTo" style="width: 100%" placeholder="选择目标节点">
+      <a-select-option v-for="n in nodes.filter((x) => x._id !== migFrom)" :key="n._id" :value="n._id">
+        {{ n.name || ('无名 (' + String(n._id).slice(0, 6) + ')') }}
+      </a-select-option>
+    </a-select>
   </a-modal>
 </template>
 

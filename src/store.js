@@ -163,6 +163,7 @@ export const fixListingNode = (id, nodeId) => ipc.send('listing_fix_node', { id,
 export const setListingState = (id, state) => ipc.send('listing_set_state', { id, state })
 export const renameNode = (nodeId, name) => ipc.send('node_rename', { nodeId, name })
 export const deleteNodeById = (nodeId) => ipc.send('node_delete', { nodeId })
+export const migrateNode = (fromId, toId) => ipc.send('node_migrate', { fromId, toId })
 
 ipc.on('condition_result', (e, result) => handleMetaResult(result, '状况已更新。'))
 ipc.on('listing_result', (e, result) =>
@@ -174,6 +175,17 @@ ipc.on('listing_result', (e, result) =>
   )
 )
 ipc.on('node_result', (e, result) => handleMetaResult(result, '节点已更新。'))
+ipc.on('node_migrate_result', (e, result) => {
+  if (result && result.ok) {
+    showSuccess(
+      '节点迁移完成: ' + (result.moved || 0) + ' 条出品记录' +
+      (result.tasksMoved ? '、' + result.tasksMoved + ' 个待执行任务' : '') +
+      '已改绑到新节点。旧节点现在可以删除了。'
+    )
+  } else {
+    showError((result && result.error) || '节点迁移失败')
+  }
+})
 ipc.on('node_mismatch', (e, info) => {
   if (!info) return
   showError(`卖出报告的浏览器与记录分配的节点不一致 (${info.product_no} / ${platformName(info.platform)})。请在出品记录里确认节点分配。`)

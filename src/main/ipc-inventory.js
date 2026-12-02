@@ -354,6 +354,27 @@ function registerInventoryIpc(ctx) {
     if (result.ok) ctx.sendInventoryMeta()
   })
 
+  ipcMain.on('node_migrate', async (e, data) => {
+    const fromId = (data || {}).fromId
+    const toId = (data || {}).toId
+    const result = ctx.inventory
+      ? await ctx.inventory.migrateNodeListings(fromId, toId)
+      : { ok: false, error: 'データ層が初期化されていません。' }
+    let tasksMoved = 0
+    if (result.ok && ctx.managerServer && ctx.managerServer.tasks) {
+      for (const t of ctx.managerServer.tasks.values()) {
+        if (t.node_id === fromId && t.status === 'pending') {
+          t.node_id = toId
+          if (ctx.persistTask) ctx.persistTask(t)
+          tasksMoved += 1
+        }
+      }
+      if (tasksMoved && ctx.sendTaskList) ctx.sendTaskList()
+    }
+    e.sender.send('node_migrate_result', Object.assign({}, result, { tasksMoved }))
+    if (result.ok) ctx.sendInventoryMeta()
+  })
+
   ipcMain.on('node_delete', async (e, data) => {
     const result = ctx.inventory
       ? await ctx.inventory.deleteNode((data || {}).nodeId)
