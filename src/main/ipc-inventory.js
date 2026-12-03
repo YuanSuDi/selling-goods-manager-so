@@ -144,6 +144,43 @@ function registerInventoryIpc(ctx) {
     if (result.ok) ctx.sendInventoryMeta()
   })
 
+  // 一括削除 (2026-12-03 So の要望): 1 件削除と同じ後始末を件数分回し、
+  // 結果はまとめて 1 回だけ返す。レコードだけを消し、プラットフォーム
+  // の出品やドキュメント在庫には触れない (単件削除と同じ意味)。
+  ipcMain.on('listing_delete_many', async (e, data) => {
+    const ids = Array.isArray((data || {}).ids)
+      ? [...new Set(data.ids.map((x) => String(x || '')).filter(Boolean))].slice(0, 500)
+      : []
+    if (!ctx.inventory) {
+      e.sender.send('listing_delete_many_result', { ok: false, error: 'データ層が初期化されていません。' })
+      return
+    }
+    let deleted = 0
+    const failed = []
+    for (const id of ids) {
+      const result = await ctx.inventory.deleteListing(id)
+      if (!result.ok) {
+        failed.push(id)
+        continue
+      }
+      deleted += 1
+      if (result.listing && result.listing.condition_id === ctx.defaultConditionId) {
+        const bind = ctx.platformBinding(result.listing.platform)
+        const rest = (await ctx.inventory.listListings(result.listing.product_no)).filter(
+          (r) => r.platform === result.listing.platform && r.condition_id === ctx.defaultConditionId
+        )
+        if (!rest.length) {
+          await ctx.dbUpdate(ctx.db, { product_no: result.listing.product_no }, {
+            $set: { [bind.refField]: null, [bind.autoField]: false },
+          })
+          ctx.refreshRenderer()
+        }
+      }
+    }
+    e.sender.send('listing_delete_many_result', { ok: true, deleted, failed })
+    if (deleted) ctx.sendInventoryMeta()
+  })
+
   ipcMain.on('listing_relist', async (e, data) => {
     try {
       const record = ctx.inventory ? await ctx.inventory.getListing((data || {}).id) : null

@@ -7,6 +7,7 @@
     docStockOf, saveListingFlags, setListingState, deleteListingById,
     relistListing, delistListingNow, relistListingNow, soState, fmtLocal,
     soUpdateRecord, showError, soPriceChange, soMultiList, soCopyListing,
+    deleteListingsByIds,
   } from '../store';
 
   const keyword = ref('');
@@ -105,6 +106,23 @@
   watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter], () => {
     groupPage.value = 1;
   });
+
+  // ---- 多选 + 批量删除记录 (2026-12-03 So 要望: 一件ずつは疲れる) ----
+  // 筛选/翻页时清空选择, 免得把看不见的记录也算进去。删除只删记录
+  // 本身, 不动平台出品和文档 (和单条「删除记录」完全同义)。
+  const selectedRowKeys = ref([]);
+  const rowSelection = computed(() => ({
+    selectedRowKeys: selectedRowKeys.value,
+    onChange: (keys) => { selectedRowKeys.value = keys; },
+  }));
+  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, groupPage], () => {
+    selectedRowKeys.value = [];
+  });
+  const confirmBulkDelete = () => {
+    if (!selectedRowKeys.value.length) return;
+    deleteListingsByIds(selectedRowKeys.value.slice());
+    selectedRowKeys.value = [];
+  };
   const pagedGroups = computed(() => {
     const maxPage = Math.max(1, Math.ceil(displayGroups.value.length / GROUP_PAGE_SIZE));
     const p = Math.min(groupPage.value, maxPage);
@@ -299,6 +317,19 @@
     <a-empty v-if="!listings.length" description="还没有出品记录。先到「待绑定」扫描并绑定在售出品。" />
     <a-empty v-else-if="!displayGroups.length" description="没有符合筛选的记录。" />
 
+    <div v-if="selectedRowKeys.length" class="bulk-bar">
+      <span>已选 {{ selectedRowKeys.length }} 条记录</span>
+      <a-popconfirm
+        :title="`删除选中的 ${selectedRowKeys.length} 条出品记录? (只删记录, 不动平台上的出品, 也不动文档; 在售的删掉后会变成未绑定, 下次扫描会再出现)`"
+        ok-text="删除"
+        cancel-text="取消"
+        @confirm="confirmBulkDelete"
+      >
+        <a-button size="small" danger>删除选中</a-button>
+      </a-popconfirm>
+      <a-button size="small" type="text" @click="selectedRowKeys = []">取消选择</a-button>
+    </div>
+
     <div v-for="g in pagedGroups" :key="g.key" class="group">
       <div class="group-head">
         <span class="code">{{ g.code }}</span>
@@ -340,6 +371,7 @@
         :pagination="false"
         size="small"
         row-key="_id"
+        :row-selection="rowSelection"
       >
         <a-table-column title="平台" :width="90">
           <template #default="{ record }">
@@ -650,6 +682,17 @@
 .hint {
   color: #8a919c;
   font-size: 12px;
+}
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  border-radius: 8px;
+  font-size: 13px;
 }
 .group {
   margin-bottom: 18px;

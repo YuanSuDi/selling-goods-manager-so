@@ -155,6 +155,18 @@ export const deleteConditionById = (id) => ipc.send('condition_delete', { id })
 export const saveListing = (data) => ipc.send('listing_save', data)
 export const saveListingFlags = (data) => ipc.send('listing_flags', data)
 export const deleteListingById = (id) => ipc.send('listing_delete', { id })
+export const deleteListingsByIds = (ids) => ipc.send('listing_delete_many', { ids })
+ipc.on('listing_delete_many_result', (e, result) => {
+  if (result && result.ok) {
+    showSuccess(
+      '已删除 ' + (result.deleted || 0) + ' 条出品记录' +
+      (result.failed && result.failed.length ? ' (失败 ' + result.failed.length + ' 条)' : '') +
+      '。平台上的出品和文档库存没有动。'
+    )
+  } else {
+    showError((result && result.error) || '批量删除失败')
+  }
+})
 export const relistListing = (id) => ipc.send('listing_relist', { id })
 export const delistListingNow = (id) => ipc.send('listing_delist_now', { id })
 export const relistListingNow = (id) => ipc.send('listing_relist_now', { id })
