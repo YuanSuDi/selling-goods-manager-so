@@ -2071,8 +2071,12 @@
       try {
         const st = await chrome.storage.local.get("autoFillRequest");
         const r = st.autoFillRequest;
+        // managerTaskId があるものだけが管理タスク用。手動コピーの
+        // 要求 (managerTaskId なし) をここで消費すると、lib/fill.js の
+        // 自動入力が走らなくなり「何も入力されない」事故になる
+        // (2026-12-03 実害: 手動コピーでタスク不一致の警告だけ出た)。
         if (
-          r && r.target === "yahoo" && r.status === "ready" &&
+          r && r.target === "yahoo" && r.status === "ready" && r.managerTaskId &&
           Date.now() - (r.at || 0) < 10 * 60 * 1000
         ) {
           req = r;
