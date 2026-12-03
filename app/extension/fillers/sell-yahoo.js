@@ -1770,7 +1770,11 @@
       note: "内容を確認してから出品してください（自動送信はしません）",
     });
 
-    FF.showPanel("Yahoo!オークション 出品フォーム入力結果 (v" + VERSION + ")", lines);
+    FF.showPanel(
+      "Yahoo!オークション 出品フォーム入力結果 (v" + VERSION + ")",
+      lines,
+      data && data.managerTask ? { taskId: data.managerTask.id } : undefined
+    );
 
     // カテゴリ未選択なら、保留データを置いて選択ページへ遷移する。
     if (pendingCategoryNav) {
@@ -1825,7 +1829,9 @@
     try {
       const st = await chrome.storage.local.get("lastFillReport");
       const fr = st.lastFillReport;
-      if (fr && Array.isArray(fr.lines)) {
+      // 自分のタスクの入力レポートにだけ自動出品の結果行を足す。手動
+      // コピーのレポートに他タスクの失敗を塗らない (2026-12-03 実害)。
+      if (fr && Array.isArray(fr.lines) && fr.taskId && fr.taskId === req.managerTaskId) {
         FF.showPanel(fr.title || "Yahoo!オークション 出品フォーム入力結果", [
           ...fr.lines.filter((l) => l.label !== "自動出品"),
           {
@@ -2232,7 +2238,8 @@
               });
               FF.showPanel(
                 rep.title || "Yahoo!オークション 出品フォーム入力結果",
-                lines
+                lines,
+                rep.taskId ? { taskId: rep.taskId } : undefined
               );
             }
           } catch (e) { /* noop */ }

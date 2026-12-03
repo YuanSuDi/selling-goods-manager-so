@@ -1535,10 +1535,13 @@
         /* noop */
       }
       // 結果パネルにも自動出品の結果行を足して、画面上で分かるようにする。
+      // ただし塗るのは「このタスク自身の入力レポート」だけ。手動入力の
+      // レポート (taskId なし) や別タスクのレポートに自動出品の失敗を
+      // 足すと、ユーザーの手動コピーが失敗したように見える (2026-12-03 実害)。
       try {
         const st = await chrome.storage.local.get("lastFillReport");
         const fr = st.lastFillReport;
-        if (fr && Array.isArray(fr.lines)) {
+        if (fr && Array.isArray(fr.lines) && fr.taskId && fr.taskId === req.managerTaskId) {
           FF.showPanel(fr.title || "メルカリ 出品フォーム入力結果", [
             ...fr.lines.filter((l) => l.label !== "自動出品"),
             {
