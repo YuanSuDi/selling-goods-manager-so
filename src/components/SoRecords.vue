@@ -57,13 +57,18 @@
   const stateFilter = ref(undefined);
   const restockFilter = ref('all');
   const delistFilter = ref('all');
+  // 按账号(节点)筛选: undefined=全部, '__none__'=未分配, 其余=node _id。
+  // So 的账号有十几个, 全部混在一页里分不开 (2026-12-05 So 要望)。
+  const nodeFilter = ref(undefined);
+  const hasUnassigned = computed(() => listings.value.some((r) => !r.node_id));
   const hasFilters = computed(() => !!(
-    selectedPrefix.value || stateFilter.value ||
+    selectedPrefix.value || stateFilter.value || nodeFilter.value ||
     restockFilter.value !== 'all' || delistFilter.value !== 'all'
   ));
   const clearFilters = () => {
     selectedPrefix.value = undefined;
     stateFilter.value = undefined;
+    nodeFilter.value = undefined;
     restockFilter.value = 'all';
     delistFilter.value = 'all';
     keyword.value = '';
@@ -94,6 +99,7 @@
       ...g,
       records: g.records.filter((r) =>
         (!stateFilter.value || r.listing_state === stateFilter.value) &&
+        (!nodeFilter.value || (nodeFilter.value === '__none__' ? !r.node_id : (r.node_id || '') === nodeFilter.value)) &&
         (restockFilter.value === 'all' || !!r.auto_restock === (restockFilter.value === 'on')) &&
         (delistFilter.value === 'all' || !!r.auto_delist === (delistFilter.value === 'on'))),
     }))
@@ -103,7 +109,7 @@
   // 组数减少导致页码越界时钳到最后一页。
   const GROUP_PAGE_SIZE = 10;
   const groupPage = ref(1);
-  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter], () => {
+  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, nodeFilter], () => {
     groupPage.value = 1;
   });
 
@@ -115,7 +121,7 @@
     selectedRowKeys: selectedRowKeys.value,
     onChange: (keys) => { selectedRowKeys.value = keys; },
   }));
-  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, groupPage], () => {
+  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, nodeFilter, groupPage], () => {
     selectedRowKeys.value = [];
   });
   const confirmBulkDelete = () => {
@@ -312,6 +318,28 @@
         <a-select-option value="off">自动下架: 关</a-select-option>
       </a-select>
       <a-button v-if="hasFilters || keyword" size="small" type="text" @click="clearFilters">清除筛选</a-button>
+    </div>
+
+    <div v-if="nodes.length" class="filterbar">
+      <span class="fb-label">账号:</span>
+      <a-button
+        size="small"
+        :type="!nodeFilter ? 'primary' : 'default'"
+        @click="nodeFilter = undefined"
+      >全部</a-button>
+      <a-button
+        v-for="n in nodes"
+        :key="n._id"
+        size="small"
+        :type="nodeFilter === n._id ? 'primary' : 'default'"
+        @click="nodeFilter = nodeFilter === n._id ? undefined : n._id"
+      >{{ nodeLabel(n._id) }}</a-button>
+      <a-button
+        v-if="hasUnassigned"
+        size="small"
+        :type="nodeFilter === '__none__' ? 'primary' : 'default'"
+        @click="nodeFilter = nodeFilter === '__none__' ? undefined : '__none__'"
+      >未分配</a-button>
     </div>
 
     <a-empty v-if="!listings.length" description="还没有出品记录。先到「待绑定」扫描并绑定在售出品。" />
