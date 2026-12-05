@@ -65,7 +65,9 @@
   const nodeFilter = ref(undefined);
   const platformFilter = ref(undefined);
   const hasUnassigned = computed(() => listings.value.some((r) => !r.node_id));
-  const presentPlatforms = computed(() => [...new Set(listings.value.map((r) => r.platform).filter(Boolean))]);
+  // So 版只做煤炉+雅虎 (出品逻辑就只写了这两个); 乐天/PayPay 不出现。
+  const presentPlatforms = computed(() =>
+    ['mercari', 'yahoo'].filter((p) => listings.value.some((r) => r.platform === p)));
   const hasFilters = computed(() => !!(
     selectedPrefix.value || stateFilter.value || nodeFilter.value || platformFilter.value ||
     restockFilter.value !== 'all' || delistFilter.value !== 'all'
