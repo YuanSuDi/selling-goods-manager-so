@@ -57,18 +57,24 @@
   const stateFilter = ref(undefined);
   const restockFilter = ref('all');
   const delistFilter = ref('all');
-  // 按账号(节点)筛选: undefined=全部, '__none__'=未分配, 其余=node _id。
-  // So 的账号有十几个, 全部混在一页里分不开 (2026-12-05 So 要望)。
+  // 按账号筛选: 账号 = 浏览器节点 × 平台 (一个配置文件里同时登录着
+  // 一个煤炉号和一个雅虎号, 只按节点分不开)。先选节点, 再选平台。
+  // nodeFilter: undefined=全部, '__none__'=未分配, 其余=node _id;
+  // platformFilter: undefined=全部平台, 其余=platform 值。
+  // (2026-12-05 So 要望 + 用户指正: 账号的判断是节点+平台两段)
   const nodeFilter = ref(undefined);
+  const platformFilter = ref(undefined);
   const hasUnassigned = computed(() => listings.value.some((r) => !r.node_id));
+  const presentPlatforms = computed(() => [...new Set(listings.value.map((r) => r.platform).filter(Boolean))]);
   const hasFilters = computed(() => !!(
-    selectedPrefix.value || stateFilter.value || nodeFilter.value ||
+    selectedPrefix.value || stateFilter.value || nodeFilter.value || platformFilter.value ||
     restockFilter.value !== 'all' || delistFilter.value !== 'all'
   ));
   const clearFilters = () => {
     selectedPrefix.value = undefined;
     stateFilter.value = undefined;
     nodeFilter.value = undefined;
+    platformFilter.value = undefined;
     restockFilter.value = 'all';
     delistFilter.value = 'all';
     keyword.value = '';
@@ -100,6 +106,7 @@
       records: g.records.filter((r) =>
         (!stateFilter.value || r.listing_state === stateFilter.value) &&
         (!nodeFilter.value || (nodeFilter.value === '__none__' ? !r.node_id : (r.node_id || '') === nodeFilter.value)) &&
+        (!platformFilter.value || r.platform === platformFilter.value) &&
         (restockFilter.value === 'all' || !!r.auto_restock === (restockFilter.value === 'on')) &&
         (delistFilter.value === 'all' || !!r.auto_delist === (delistFilter.value === 'on'))),
     }))
@@ -109,7 +116,7 @@
   // 组数减少导致页码越界时钳到最后一页。
   const GROUP_PAGE_SIZE = 10;
   const groupPage = ref(1);
-  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, nodeFilter], () => {
+  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, nodeFilter, platformFilter], () => {
     groupPage.value = 1;
   });
 
@@ -121,7 +128,7 @@
     selectedRowKeys: selectedRowKeys.value,
     onChange: (keys) => { selectedRowKeys.value = keys; },
   }));
-  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, nodeFilter, groupPage], () => {
+  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, nodeFilter, platformFilter, groupPage], () => {
     selectedRowKeys.value = [];
   });
   const confirmBulkDelete = () => {
@@ -340,6 +347,20 @@
         :type="nodeFilter === '__none__' ? 'primary' : 'default'"
         @click="nodeFilter = nodeFilter === '__none__' ? undefined : '__none__'"
       >未分配</a-button>
+      <span class="fb-sep" />
+      <span class="fb-label">平台:</span>
+      <a-button
+        size="small"
+        :type="!platformFilter ? 'primary' : 'default'"
+        @click="platformFilter = undefined"
+      >全部</a-button>
+      <a-button
+        v-for="p in presentPlatforms"
+        :key="p"
+        size="small"
+        :type="platformFilter === p ? 'primary' : 'default'"
+        @click="platformFilter = platformFilter === p ? undefined : p"
+      >{{ platformName(p) }}</a-button>
     </div>
 
     <a-empty v-if="!listings.length" description="还没有出品记录。先到「待绑定」扫描并绑定在售出品。" />
