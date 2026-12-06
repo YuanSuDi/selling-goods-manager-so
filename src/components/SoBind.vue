@@ -182,7 +182,7 @@
     const r = codeResults.value[issue.listingId];
     if (!r || r.code) return '';
     if ((r.candidates || []).length > 1) return '说明里有多个编号: ' + r.candidates.join(' / ') + ', 请手填';
-    return '说明里没找到「商品番号」';
+    return '说明里没找到「商品番号/管理番号」';
   };
 
   // 多选 + 一键绑定: 每条用自己那行填的编号/状况; 没填编号的跳过并报数。
@@ -272,10 +272,10 @@
           一键绑定选中 ({{ selected.size }})
         </a-button>
       </a-tooltip>
-      <a-tooltip title="打开勾选出品的商品页, 从说明末尾的「商品番号:」提取编号, 并读取商品状态和价格, 自动填到各行里 (手填过的不覆盖)。一次最多 50 条。">
+      <a-tooltip title="打开勾选出品的商品页, 从说明末尾的「商品番号:/管理番号:」提取编号, 并读取商品状态和价格, 自动填到各行里 (手填过的不覆盖)。一次最多 50 条。">
         <a-button size="small" :disabled="!selected.size" @click="scanSelected">扫描编号</a-button>
       </a-tooltip>
-      <span class="hint">每条用它自己那行填的编号/状况绑定; 编号或状况没填的会跳过。扫描编号从商品说明末尾的「商品番号:」提取, 一次最多 50 条。</span>
+      <span class="hint">每条用它自己那行填的编号/状况绑定; 编号或状况没填的会跳过。扫描编号从商品说明末尾的「商品番号:/管理番号:」提取, 一次最多 50 条。</span>
     </div>
     <a-empty v-if="!unclaimed.length" description="没有未绑定的出品。先点上面的扫描。" />
     <div v-for="issue in pagedUnclaimed" :key="issue.key" class="issue">
