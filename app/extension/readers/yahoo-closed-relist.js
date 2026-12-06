@@ -186,6 +186,7 @@
         #confirmRow label { font-size: 11px; line-height: 1.5; }
         #status { margin-top: 8px; color: #444; white-space: pre-wrap; overflow-wrap: anywhere; }
         #stop { margin-top: 8px; }
+        #snap { margin-top: 10px; width: 100%; font-weight: 400; font-size: 12px; }
       </style>
       <section class="card">
         <h2>Yahoo!オークション 未落札商品の再出品</h2>
@@ -198,6 +199,7 @@
         </div>
         <button id="start" type="button" hidden disabled>自動で再出品</button>
         <button id="stop" type="button" hidden>停止</button>
+        <button id="snap" type="button">🔍 ページ状態を保存（診断用）</button>
         <div id="status" role="status"></div>
       </section>
     `;
@@ -210,6 +212,7 @@
       confirm: shadow.querySelector("#confirm"),
       start: shadow.querySelector("#start"),
       stop: shadow.querySelector("#stop"),
+      snap: shadow.querySelector("#snap"),
       status: shadow.querySelector("#status"),
     };
     ui.previewButton.addEventListener("click", preview);
@@ -218,6 +221,23 @@
     });
     ui.start.addEventListener("click", start);
     ui.stop.addEventListener("click", stop);
+    ui.snap.addEventListener("click", () => {
+      try {
+        const html = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
+        const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        const ts = new Date().toISOString().replace(/[:.]/g, "-");
+        a.href = url;
+        a.download = "furimacopy-page-" + location.hostname + "-" + ts + ".html";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      } catch (e) {
+        if (ui) ui.status.textContent = "保存失敗: " + String((e && e.message) || e);
+      }
+    });
     document.documentElement.appendChild(host);
     renderLatestState().catch((e) => {
       if (ui && ui.host === host) {
