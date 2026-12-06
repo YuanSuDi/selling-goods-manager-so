@@ -1349,29 +1349,36 @@ async function deleteYahooClosedEntry(tabId, itemId) {
     };
     return { ok: false, reason: reasons[acted] || reasons.error };
   }
-  await remoteSleep(1200);
-  // 確認ダイアログが出た場合だけ、その削除確定ボタンを押す
-  // (キャンセル系は絶対に押さない)。出なければそのまま進む。
-  await chrome.scripting
+  // 実ページ確認 (2026-12-06、ユーザーの実演で確定): 事前の確認
+  // ダイアログは無い。削除ボタンを押すと即削除され、完了モーダル
+  // 「選択した項目を削除しました」が出る (OK で閉じる)。このモーダル
+  // の出現が削除受理の合図 — Yahoo 自身が「反映に時間がかかることが
+  // あります」と案内するため、一覧への即時反映は保証されず、再読込
+  // チェックを主判定には使わない (ユーザーの指定でもある)。
+  const completed = await chrome.scripting
     .executeScript({
       target: { tabId },
       func: async () => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const visible = (el) => {
-          const s = getComputedStyle(el);
-          return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+          const st = getComputedStyle(el);
+          return st.display !== "none" && st.visibility !== "hidden" && el.getClientRects().length > 0;
         };
-        for (let i = 0; i < 10; i++) {
-          const cands = Array.from(
-            document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]')
-          ).filter(visible);
-          const hit = cands.find((el) => {
-            const t = String(el.innerText || el.value || "").replace(/\s+/g, " ").trim();
-            if (/キャンセル|やめる|戻る|削除しない|閉じる/.test(t)) return false;
-            return /^(削除する|削除|OK|はい)$/.test(t);
-          });
-          if (hit) {
-            hit.click();
+        for (let i = 0; i < 15; i++) {
+          const head = Array.from(document.querySelectorAll("h2")).find(
+            (el) =>
+              visible(el) &&
+              String(el.textContent || "").replace(/\s+/g, " ").trim() ===
+                "選択した項目を削除しました"
+          );
+          if (head) {
+            const dlg = head.closest("dialog, [role='dialog']") || document;
+            const ok = Array.from(dlg.querySelectorAll("button")).find(
+              (el) =>
+                visible(el) &&
+                String(el.innerText || "").replace(/\s+/g, " ").trim() === "OK"
+            );
+            if (ok) ok.click();
             return true;
           }
           await sleep(400);
@@ -1379,14 +1386,20 @@ async function deleteYahooClosedEntry(tabId, itemId) {
         return false;
       },
     })
+    .then((r) => !!(r[0] && r[0].result))
     .catch(() => false);
-  await remoteSleep(1500);
-  // 検証: 一覧を開き直して対象 ID が消えていること。
+  if (completed) return { ok: true };
+  // 完了モーダルが出なかった場合の予備判定: 一覧を開き直して対象 ID
+  // が消えているかで判断する。
+  await remoteSleep(1200);
   await chrome.tabs.reload(tabId);
   await waitForTabComplete(tabId, 45000);
   await remoteSleep(1500);
   if (await findInPage()) {
-    return { ok: false, reason: "削除を確認できませんでした（終了分一覧に残っています）" };
+    return {
+      ok: false,
+      reason: "削除を確認できませんでした（完了モーダルも出ず、一覧にも残っています）",
+    };
   }
   return { ok: true };
 }
