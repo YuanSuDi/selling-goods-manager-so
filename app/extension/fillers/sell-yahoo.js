@@ -1854,8 +1854,14 @@
 
     // ブランド・シリーズ: カテゴリ起因の Yahoo 自動入力が残っていたら
     // 空にする (カテゴリ往復が要る場合は戻り側でも同じ処理をする)。
-    const bsLine = await clearCatalogBrandSeries().catch(() => null);
-    if (bsLine) lines.push(bsLine);
+    // カテゴリ未選択でこれから選択ページへ遷移する場合は、自動入力は
+    // まだ発生し得ないのでここでは待たない (最大12秒のポーリングが
+    // 遷移前の無駄な待ち時間になる。2026-12-06 ユーザー指摘で判明)。
+    // 復帰側で必ず処理する。
+    if (!pendingCategoryNav) {
+      const bsLine = await clearCatalogBrandSeries().catch(() => null);
+      if (bsLine) lines.push(bsLine);
+    }
 
     lines.push({
       label: "送信前確認",
