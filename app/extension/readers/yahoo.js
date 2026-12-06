@@ -16,6 +16,21 @@
   const FC = window.FurimaCopy;
   if (!FC) return;
 
+  // Yahoo の JSON-LD は name / description が HTML エスケープされたまま
+  // 入っている (実測 2026-12-06, r1255165503: name は
+  // "Pixel Watch 3/2&amp;Fitbit ..." で、JSON として読んでも &amp; は
+  // 戻らない)。そのままコピーするとタイトルに "&amp;" が写るため、
+  // JSON-LD 由来の文字列だけ textarea で 1 回だけデコードする。
+  // DOM 由来の文字列はブラウザが復号済みなので対象にしない (二重復号で
+  // 壊れる)。売り手が実際に "&amp;" と打った題名は Yahoo 側で
+  // "&amp;amp;" になるため、1 回の復号で元に戻る。
+  function decodeEntities(s) {
+    if (typeof s !== "string" || s.indexOf("&") === -1) return s;
+    const ta = document.createElement("textarea");
+    ta.innerHTML = s;
+    return ta.value;
+  }
+
   function extractFromJsonLd() {
     for (const node of FC.dom.jsonLdList()) {
       const type = node["@type"];
@@ -24,8 +39,8 @@
       const offers = Array.isArray(node.offers) ? node.offers[0] : node.offers;
       const images = node.image ? (Array.isArray(node.image) ? node.image : [node.image]) : [];
       return {
-        title: typeof node.name === "string" ? node.name : null,
-        description: typeof node.description === "string" ? node.description : null,
+        title: typeof node.name === "string" ? decodeEntities(node.name) : null,
+        description: typeof node.description === "string" ? decodeEntities(node.description) : null,
         price: offers ? FC.parsePrice(offers.price) : null,
         imageUrls: images.filter((x) => typeof x === "string"),
       };
@@ -196,14 +211,30 @@
           if (m) winPrice = parseInt(m[1], 10);
         }
         if (!shipMethod && t.includes('"methods"')) {
-          const m = t.match(/"shipping":\{"methods":\[\{"id":"[^"]*","name":"((?:[^"\\]|\\.)*)"/);
-          if (m) {
-            try { shipMethod = JSON.parse('"' + m[1] + '"'); } catch (e) { shipMethod = null; }
-            // 状態 JSON の名称は「おてがる配送ゆうパケット」のように
-            // 接頭辞付きで返る（2026-11-23 実測）。フォームのカード名は
-            // 接頭辞なし（ゆうパケット）なので、既知名称の最長一致で
-            // 正規化しておかないと自動選択が永遠に一致しない。
-            if (shipMethod) shipMethod = matchShipMethod(shipMethod) || shipMethod;
+          // shipping.methods は「出品者が選んだ方法」ではなく候補一覧の
+          // ことがある（2026-11-26 実測: 実際はゆうパックのみ提供の商品で
+          // 先頭がゆうパケットだった）。要素が 1 つだけのときだけ採用し、
+          // 複数あるときは DOM 側（配送方法の詳細と一致する表示）を優先
+          // させるため null のままにする。
+          const start = t.indexOf('"shipping":{"methods":[');
+          if (start >= 0) {
+            const block = t.slice(start, start + 4000);
+            const end = block.indexOf("]}");
+            const arrText = end >= 0 ? block.slice(0, end) : block;
+            const names = [];
+            const re = /\{"id":"[^"]*","name":"((?:[^"\\]|\\.)*)"/g;
+            let mm;
+            while ((mm = re.exec(arrText)) !== null && names.length <= 2) {
+              try { names.push(JSON.parse('"' + mm[1] + '"')); } catch (e) { /* 壊れた要素は数えない */ }
+            }
+            if (names.length === 1) {
+              shipMethod = names[0];
+              // 状態 JSON の名称は「おてがる配送ゆうパケット」のように
+              // 接頭辞付きで返る（2026-11-23 実測）。フォームのカード名は
+              // 接頭辞なし（ゆうパケット）なので、既知名称の最長一致で
+              // 正規化しておかないと自動選択が永遠に一致しない。
+              if (shipMethod) shipMethod = matchShipMethod(shipMethod) || shipMethod;
+            }
           }
         }
         if (descHtml && shipMethod) break;
@@ -313,6 +344,133 @@
     };
   }
 
+  // 「配送方法の詳細」ポップアップを開き、提供される配送方法を全部読む
+  // （2026-11-26 ユーザー承認）。ポップアップが権威。おてがる配送の
+  // 接頭辞の有無でフォーム側の対応先が変わる（おてがるカード / その他
+  // select）ため、{ name: 接頭辞なし名称, official: bool } で返す。
+  // 読めなければ null（従来の単一読みに委ねる）。コピーを止めない。
+  async function readShippingMethodsFromPopup() {
+    const parseMethodText = (raw0) => {
+      const raw = (raw0 || "").replace(/\s+/g, " ").trim();
+      if (!raw || raw.length > 60) return null;
+      let official = false;
+      let rest = raw;
+      if (rest.startsWith("おてがる配送")) {
+        official = true;
+        rest = rest.slice("おてがる配送".length).trim();
+      }
+      const name = SHIP_METHOD_NAMES.find(
+        (n) => rest === n || (rest.startsWith(n) && rest.length - n.length <= 30)
+      );
+      return name ? { name, official } : null;
+    };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    // 実 DOM（2026-11-26 ユーザーが DevTools / コンソールで実証）:
+    // ポップアップは同ページ内の <dialog>（#modalArea 内）だが、方法の
+    // li > dl > dt は「開くまで DOM に存在しない」（未展開で query すると
+    // 0 件）。一度開けば内容は DOM に残る。開くのは <button> の
+    // 「配送方法の詳細」。素の .click() では about:blank タブが開く
+    // 副作用があったため、座標付きのイベント列で人間らしく押す。
+    const readFromDialog = () => {
+      const dialog = Array.from(
+        document.querySelectorAll("#modalArea dialog, dialog")
+      ).find((d) => (d.textContent || "").includes("配送方法と送料"));
+      if (!dialog) return null;
+      const methods = [];
+      const seen = new Set();
+      for (const dt of dialog.querySelectorAll("li dt")) {
+        const m = parseMethodText(dt.textContent || "");
+        if (!m) continue;
+        const key = (m.official ? "o:" : "p:") + m.name;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        methods.push(m);
+      }
+      if (!methods.length) {
+        const els = Array.from(
+          dialog.querySelectorAll("th, td, dd, li, div, p, span")
+        );
+        const byKey = new Map();
+        els.forEach((el, idx) => {
+          const m = parseMethodText(el.textContent || "");
+          if (!m) return;
+          const key = (m.official ? "o:" : "p:") + m.name;
+          const prev = byKey.get(key);
+          const len = (el.textContent || "").length;
+          if (!prev || len < prev.len) byKey.set(key, { ...m, len, idx });
+        });
+        Array.from(byKey.values())
+          .sort((a, b) => a.idx - b.idx)
+          .forEach((m) => methods.push({ name: m.name, official: m.official }));
+      }
+      return methods.length ? { dialog, methods } : null;
+    };
+    const humanClick = (el) => {
+      try {
+        el.scrollIntoView({ block: "center" });
+        const r = el.getBoundingClientRect();
+        const x = r.left + r.width / 2;
+        const y = r.top + r.height / 2;
+        const t = document.elementFromPoint(x, y) || el;
+        const opts = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: x,
+          clientY: y,
+          button: 0,
+        };
+        for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+          t.dispatchEvent(new MouseEvent(type, opts));
+        }
+      } catch (e) { /* noop */ }
+    };
+    try {
+      // 1) 既に開かれたことがある等で内容が DOM にあれば、そのまま読む。
+      const already = readFromDialog();
+      if (already) return already.methods;
+      // 2) 「配送方法の詳細」ボタン（<span> を包む <button>）を開く。
+      const btn =
+        Array.from(document.querySelectorAll("button")).find(
+          (b) => (b.textContent || "").replace(/\s+/g, "").trim() === "配送方法の詳細"
+        ) ||
+        Array.from(document.querySelectorAll("a, span, div, li")).find((el) => {
+          const t = (el.textContent || "").replace(/\s+/g, "").trim();
+          return t === "配送方法の詳細";
+        });
+      if (!btn) return null;
+      humanClick(btn);
+      let got = null;
+      for (let i = 0; i < 16 && !got; i++) {
+        await sleep(250);
+        got = readFromDialog();
+      }
+      if (!got) {
+        // 座標クリックで開かなければ native click を 1 回だけ試す。
+        try { btn.click(); } catch (e) { /* noop */ }
+        for (let i = 0; i < 16 && !got; i++) {
+          await sleep(250);
+          got = readFromDialog();
+        }
+      }
+      if (!got) return null;
+      // 3) 閉じる（読めた場合のみ）。
+      const closeBtn = Array.from(
+        got.dialog.querySelectorAll("a, button")
+      ).find(
+        (el) => (el.textContent || "").replace(/\s+/g, "").trim() === "閉じる"
+      );
+      if (closeBtn) humanClick(closeBtn);
+      else if (typeof got.dialog.close === "function") {
+        try { got.dialog.close(); } catch (e) { /* noop */ }
+      }
+      return got.methods;
+    } catch (e) {
+      console.warn("[FurimaCopy] shipping popup read failed", e);
+      return null;
+    }
+  }
+
   async function handleCopy() {
     let jsonData = null;
     try {
@@ -340,6 +498,18 @@
       if (cleanHtml) data.descriptionHtml = cleanHtml;
     }
     if (state.shipMethod) data.shippingMethod = state.shipMethod;
+    // 配送方法の詳細ポップアップが読めれば、それが権威（複数方法と
+    // おてがる接頭辞の区別を含む）。shippingMethod には先頭を入れ、
+    // 従来の単一選択経路との互換を保つ。
+    try {
+      const popupMethods = await readShippingMethodsFromPopup();
+      if (popupMethods && popupMethods.length) {
+        data.shippingMethods = popupMethods;
+        data.shippingMethod = popupMethods[0].name;
+      }
+    } catch (e) {
+      console.warn("[FurimaCopy] shipping popup read failed", e);
+    }
     if (state.categoryPath) data.categoryText = state.categoryPath;
     // 価格は状態 JSON を正とする: 開始価格は initPrice（入札があると
     // DOM の現在価格とずれる）。開始価格より高い winPrice がある場合だけ
