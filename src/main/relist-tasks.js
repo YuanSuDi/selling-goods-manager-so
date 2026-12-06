@@ -108,6 +108,13 @@ function createRelistTasks(ctx) {
       condition_id: record.condition_id,
       listing_id: record._id,
       node_id: record.node_id || '',
+      // Yahoo で下架時に終了分一覧から行を削除したレコードは、元の
+      // 終了オークションが消えているためシステム再出品できない。
+      // コピー出品 (copyMode) に回す。全ての補充入口 (補充出品・
+      // 再上架・巡検の自動補充) はこの関数を通るので、ここで一括対応。
+      ...(record.platform === 'yahoo' && record.closed_deleted
+        ? { copyMode: true }
+        : {}),
     })
     ctx.sendTaskList()
     return task

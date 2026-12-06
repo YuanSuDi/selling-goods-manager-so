@@ -910,6 +910,7 @@ function delistPostResultFactory(cfg, task) {
           message: message || null,
           hasBids: !!(extra && extra.hasBids),
           paused: !!(extra && extra.paused),
+          closedDeleted: !!(extra && extra.closedDeleted),
         }),
       });
     } catch (e) {
@@ -1237,6 +1238,159 @@ async function readYahooBidCount(tabId) {
   return typeof v === "number" && isFinite(v) ? v : null;
 }
 
+// Yahoo 下架の後始末 (So 分支専用、2026-12-06 ユーザー確定): 取消しが
+// 確認できたら、出品終了分（落札者なし）一覧からそのオークションの行
+// だけを削除する。残っていると未落札一括再出品で在庫 0 の商品まで
+// 蘇ってしまうため (So の手作業の自動化)。
+//  - 対象行以外は絶対に触らない: 「ページ内すべてを選択」は押さない、
+//    チェックは対象行の 1 件だけ。
+//  - 一覧で見つからなければリロードして再探し (最大 3 回)、それでも
+//    なければ失敗として返す (ユーザーの指定ルール)。
+//  - 戻り値で成否を返し、下架自体の成否とは分けて扱う (削除に失敗
+//    しても下架は成功として報告し、文言で警告する)。
+async function deleteYahooClosedEntry(tabId, itemId) {
+  const closedUrl = "https://auctions.yahoo.co.jp/my/closed?hasWinner=0";
+  const findInPage = async () => {
+    const r = await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        func: (id) => {
+          const list = document.getElementById("itm") || document;
+          for (const link of list.querySelectorAll('a[href*="/sell/jp/show/resubmit"]')) {
+            let u;
+            try {
+              u = new URL(link.href, location.href);
+            } catch (e) {
+              continue;
+            }
+            if (u.searchParams.get("aID") === id) return true;
+          }
+          return false;
+        },
+        args: [itemId],
+      })
+      .catch(() => null);
+    return !!(r && r[0] && r[0].result);
+  };
+  await chrome.tabs.update(tabId, { url: closedUrl, active: true });
+  await waitForTabComplete(tabId, 45000);
+  await remoteSleep(1800);
+  let found = await findInPage();
+  for (let reload = 0; !found && reload < 3; reload++) {
+    await chrome.tabs.reload(tabId);
+    await waitForTabComplete(tabId, 45000);
+    await remoteSleep(1500);
+    found = await findInPage();
+  }
+  if (!found) {
+    return { ok: false, reason: "終了分一覧で見つかりませんでした（更新3回）" };
+  }
+  // 対象行だけチェック → 一括削除ボタンが有効になるまで待って押す。
+  const acted = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: async (id) => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const list = document.getElementById("itm") || document;
+        let row = null;
+        for (const link of list.querySelectorAll('a[href*="/sell/jp/show/resubmit"]')) {
+          let u;
+          try {
+            u = new URL(link.href, location.href);
+          } catch (e) {
+            continue;
+          }
+          if (u.searchParams.get("aID") === id) {
+            row = link.closest("li, tr, [role='row']") || link.parentElement;
+            break;
+          }
+        }
+        if (!row) return "norow";
+        const box = row.querySelector('input[type="checkbox"]');
+        if (!box) return "nocheckbox";
+        if (!box.checked) {
+          box.click();
+          if (!box.checked) {
+            const lab =
+              box.closest("label") ||
+              (box.id ? document.querySelector('label[for="' + box.id + '"]') : null);
+            if (lab) lab.click();
+          }
+        }
+        if (!box.checked) return "unchecked";
+        for (let i = 0; i < 10; i++) {
+          const btns = Array.from(
+            document.querySelectorAll('button, input[type="button"], input[type="submit"]')
+          );
+          const btn = btns.find(
+            (el) =>
+              String(el.innerText || el.value || "").replace(/\s+/g, " ").trim() ===
+              "選択した項目を削除"
+          );
+          if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+            btn.click();
+            return "clicked";
+          }
+          await sleep(400);
+        }
+        return "nodeletebtn";
+      },
+      args: [itemId],
+    })
+    .then((r) => (r[0] && r[0].result) || "error")
+    .catch(() => "error");
+  if (acted !== "clicked") {
+    const reasons = {
+      norow: "対象の行が見つかりませんでした",
+      nocheckbox: "行のチェックボックスが見つかりませんでした",
+      unchecked: "チェックを入れられませんでした",
+      nodeletebtn: "「選択した項目を削除」ボタンが有効になりませんでした",
+      error: "削除操作に失敗しました",
+    };
+    return { ok: false, reason: reasons[acted] || reasons.error };
+  }
+  await remoteSleep(1200);
+  // 確認ダイアログが出た場合だけ、その削除確定ボタンを押す
+  // (キャンセル系は絶対に押さない)。出なければそのまま進む。
+  await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const visible = (el) => {
+          const s = getComputedStyle(el);
+          return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+        };
+        for (let i = 0; i < 10; i++) {
+          const cands = Array.from(
+            document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]')
+          ).filter(visible);
+          const hit = cands.find((el) => {
+            const t = String(el.innerText || el.value || "").replace(/\s+/g, " ").trim();
+            if (/キャンセル|やめる|戻る|削除しない|閉じる/.test(t)) return false;
+            return /^(削除する|削除|OK|はい)$/.test(t);
+          });
+          if (hit) {
+            hit.click();
+            return true;
+          }
+          await sleep(400);
+        }
+        return false;
+      },
+    })
+    .catch(() => false);
+  await remoteSleep(1500);
+  // 検証: 一覧を開き直して対象 ID が消えていること。
+  await chrome.tabs.reload(tabId);
+  await waitForTabComplete(tabId, 45000);
+  await remoteSleep(1500);
+  if (await findInPage()) {
+    return { ok: false, reason: "削除を確認できませんでした（終了分一覧に残っています）" };
+  }
+  return { ok: true };
+}
+
 async function executeYahooDelistTask(cfg, task) {
   const stopKeepAlive = startKeepAlive();
   const postResult = delistPostResultFactory(cfg, task);
@@ -1398,7 +1552,22 @@ async function executeYahooDelistTask(cfg, task) {
     if (stillListed) {
       throw new Error("取消しを確認できませんでした（出品中一覧に残っています）");
     }
-    await postResult(true, "出品を取り消しました: " + itemId);
+    // 後始末: 終了分（落札者なし）一覧からこの行を削除する。失敗しても
+    // 下架自体は成功として報告し、文言で警告する (手動削除に回す)。
+    const del = await deleteYahooClosedEntry(tabId, itemId).catch((e) => ({
+      ok: false,
+      reason: String((e && e.message) || e),
+    }));
+    if (del.ok) {
+      await postResult(true, "出品を取り消しました: " + itemId + "（終了分から削除済み）", {
+        closedDeleted: true,
+      });
+    } else {
+      await postResult(
+        true,
+        "出品を取り消しました: " + itemId + "（終了分の削除に失敗: " + del.reason + "）"
+      );
+    }
   } catch (e) {
     await postResult(false, String((e && e.message) || e));
   } finally {

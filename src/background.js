@@ -421,6 +421,8 @@ function startManagerServer() {
           fresh_listing: true,
           listed_at: new Date().toISOString(),
           state_at: new Date().toISOString(),
+          // 新しい出品が立ったので終了分削除の印は消費済みにする。
+          closed_deleted: false,
         }
         if (newListingId) {
           patch.listing_id = newListingId
@@ -520,6 +522,11 @@ function startManagerServer() {
         state_at: now,
         error: null,
         status: 'active',
+        // Yahoo: 終了分一覧から行を削除済みなら印を残す。削除された
+        // 終了オークションはシステム再出品できないため、補充時に
+        // createRelistTaskForRecord がコピー出品へ回す根拠になる。
+        // (削除に失敗した場合は false のまま = 再出品経路は生きている)
+        closed_deleted: !!(task.result && task.result.closedDeleted),
       })
       if (isDefaultRecord) {
         db.update(

@@ -463,6 +463,10 @@ function createManagerServer(options) {
           // 下架タスク専用: Mercari は削除ではなく一時停止になった印
           // （ID を保持するため、レコード側の反映が変わる）。
           paused: !!body.paused,
+          // 下架タスク専用: Yahoo で取消し後に出品終了分（落札者なし）
+          // 一覧から行を削除できた印。レコードに closed_deleted として
+          // 残し、補充はシステム再出品ではなくコピー出品に回す。
+          closedDeleted: !!body.closedDeleted,
           // 绑定体检タスク専用: 在售リストの列挙結果 { complete, items }。
           scan: sanitizeScan(body.scan),
           // 扫描编号タスク専用: 商品ページの説明テキスト集。
