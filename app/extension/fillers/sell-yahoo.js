@@ -1349,6 +1349,71 @@
     return null;
   }
 
+  // メーカー・ブランド / シリーズ の自動入力クリア (2026-12-06 ユーザー
+  // 指定、全ての Yahoo コピー入力が対象): カテゴリを選ぶと Yahoo の
+  // カタログが勝手に値を入れることがある (実例: ORICO の CPU スタンドに
+  // NEC / PC-9800シリーズ)。コピー元に無い値なので、残っていたら必ず
+  // 空にする。テキスト入力 (brand_line_text / series_line_text*) と紐づく
+  // カタログ ID の hidden (brand_line_id / series_line_id) を一緒に消す。
+  // カタログ側の遅延入力に備え、消したあと少し待って再確認し、戻って
+  // いたらもう一度だけ消す。戻り値: パネル行 (対象フィールド自体が
+  // 無い、または最初から空なら null)。
+  async function clearCatalogBrandSeries() {
+    const textInputs = () =>
+      Array.from(
+        document.querySelectorAll(
+          'input[id^="brand_line_text"], input[id^="series_line_text"]'
+        )
+      ).filter((el) => el.type === "text" || el.type === "");
+    const idInputs = () =>
+      Array.from(
+        document.querySelectorAll(
+          'input[type="hidden"][name*="brand_line_id"], input[type="hidden"][id*="brand_line_id"], input[type="hidden"][name*="series_line_id"], input[type="hidden"][id*="series_line_id"]'
+        )
+      );
+    const wipe = () => {
+      for (const el of textInputs()) {
+        if (el.value) {
+          el.value = "";
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+      for (const el of idInputs()) {
+        if (el.value) el.value = "";
+      }
+    };
+    if (!textInputs().length && !idInputs().length) return null;
+    const present = textInputs()
+      .map((el) => (el.value || "").trim())
+      .filter(Boolean);
+    const hasIds = idInputs().some((el) => (el.value || "").trim());
+    if (!present.length && !hasIds) return null;
+    wipe();
+    await new Promise((r) => setTimeout(r, 1200));
+    if (textInputs().some((el) => (el.value || "").trim())) {
+      wipe();
+      await new Promise((r) => setTimeout(r, 600));
+    }
+    const left = textInputs()
+      .map((el) => (el.value || "").trim())
+      .filter(Boolean);
+    if (left.length) {
+      return {
+        label: "ブランド・シリーズ",
+        status: "fail",
+        note: "Yahoo の自動入力をクリアできませんでした: " + left.join(" / "),
+      };
+    }
+    return {
+      label: "ブランド・シリーズ",
+      status: "ok",
+      note:
+        "Yahoo の自動入力をクリアしました" +
+        (present.length ? "（" + present.join(" / ") + "）" : ""),
+    };
+  }
+
   async function handleFill() {
     logFormCensus();
     const data = await FC.load();
@@ -1763,6 +1828,11 @@
     } else {
       lines.push({ label: "カテゴリ", status: "manual", note: "手動で選択してください" });
     }
+
+    // ブランド・シリーズ: カテゴリ起因の Yahoo 自動入力が残っていたら
+    // 空にする (カテゴリ往復が要る場合は戻り側でも同じ処理をする)。
+    const bsLine = await clearCatalogBrandSeries().catch(() => null);
+    if (bsLine) lines.push(bsLine);
 
     lines.push({
       label: "送信前確認",
@@ -2227,7 +2297,7 @@
             const repRes = await chrome.storage.local.get("lastFillReport");
             const rep = repRes.lastFillReport;
             if (rep && Array.isArray(rep.lines)) {
-              const lines = rep.lines.map((l) => {
+              let lines = rep.lines.map((l) => {
                 if (l.label === "カテゴリ") {
                   return { label: l.label, status: "ok", note: pending.path || shown };
                 }
@@ -2236,6 +2306,15 @@
                 }
                 return l;
               });
+              // カテゴリ確定で Yahoo がブランド・シリーズを自動入力する
+              // ことがあるので、復帰側でもクリアして行を差し替える
+              // (showPanel 経由で lastFillReport に残り、送信ガードの
+              // 判定対象になる)。
+              const bsLine = await clearCatalogBrandSeries().catch(() => null);
+              if (bsLine) {
+                lines = lines.filter((l) => l.label !== "ブランド・シリーズ");
+                lines.push(bsLine);
+              }
               FF.showPanel(
                 rep.title || "Yahoo!オークション 出品フォーム入力結果",
                 lines,
