@@ -1404,6 +1404,46 @@ async function deleteYahooClosedEntry(tabId, itemId) {
   return { ok: true };
 }
 
+// 終了分（落札者なし）一覧に itemId が現れるまでポーリングする。
+// 取消しの成否の正面の証拠はこちらの出現であり、出品中一覧の
+// 残存表示は当てにしない (2026-12-06 の誤報の教訓)。
+async function waitForYahooClosedEntry(tabId, itemId, timeoutMs) {
+  const closedUrl = "https://auctions.yahoo.co.jp/my/closed?hasWinner=0";
+  const findInPage = async () => {
+    const r = await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        func: (id) => {
+          const list = document.getElementById("itm") || document;
+          for (const link of list.querySelectorAll('a[href*="/sell/jp/show/resubmit"]')) {
+            let u;
+            try {
+              u = new URL(link.href, location.href);
+            } catch (e) {
+              continue;
+            }
+            if (u.searchParams.get("aID") === id) return true;
+          }
+          return false;
+        },
+        args: [itemId],
+      })
+      .catch(() => null);
+    return !!(r && r[0] && r[0].result);
+  };
+  await chrome.tabs.update(tabId, { url: closedUrl, active: true });
+  await waitForTabComplete(tabId, 45000);
+  await remoteSleep(1500);
+  const deadline = Date.now() + (timeoutMs || 60000);
+  for (;;) {
+    if (await findInPage()) return true;
+    if (Date.now() >= deadline) return false;
+    await chrome.tabs.reload(tabId);
+    await waitForTabComplete(tabId, 45000);
+    await remoteSleep(1500);
+  }
+}
+
 async function executeYahooDelistTask(cfg, task) {
   const stopKeepAlive = startKeepAlive();
   const postResult = delistPostResultFactory(cfg, task);
@@ -1418,13 +1458,37 @@ async function executeYahooDelistTask(cfg, task) {
       String(task.itemUrl || "").match(/^([a-zA-Z]?\d+)$/);
     const itemId = m && m[1];
     if (!itemId) throw new Error("タスクのオークション ID を特定できませんでした: " + (task.itemUrl || ""));
-    const tab = await chrome.tabs.create({ url: task.itemUrl, active: true });
+    const tab = await chrome.tabs.create({ url: "about:blank", active: true });
     tabId = tab.id;
     try {
       await chrome.tabs.update(tabId, { autoDiscardable: false });
     } catch (e) {
       /* noop */
     }
+    // 自己回復: 既に終了分（落札者なし）に載っていれば取消しは成立
+    // 済みなので、取消し導線には入らず終了分の削除だけ行って成功に
+    // する (前回実行で取消しは成立したのに検証で失敗した場合の回収)。
+    // 別ノード (別アカウント) の終了分に同じ ID は存在しないため、
+    // 所有権ゲートより前に置いても誤爆しない。
+    const alreadyClosed = await waitForYahooClosedEntry(tabId, itemId, 20000);
+    if (alreadyClosed) {
+      const del = await deleteYahooClosedEntry(tabId, itemId).catch((e) => ({
+        ok: false,
+        reason: String((e && e.message) || e),
+      }));
+      if (del.ok) {
+        await postResult(true, "既に取消し済みでした: " + itemId + "（終了分から削除済み）", {
+          closedDeleted: true,
+        });
+      } else {
+        await postResult(
+          true,
+          "既に取消し済みでした: " + itemId + "（終了分の削除に失敗: " + del.reason + "）"
+        );
+      }
+      return;
+    }
+    await chrome.tabs.update(tabId, { url: task.itemUrl, active: true });
     await waitForTabComplete(tabId, 45000);
     await remoteSleep(2000);
     // 所有権ゲート: 商品ページの出品者信号 → 出品中一覧の在席確認。
@@ -1560,10 +1624,26 @@ async function executeYahooDelistTask(cfg, task) {
     }
     if (!confirmed) throw new Error("取り消しの確認ボタンが見つからないか、有効になりませんでした");
     await remoteSleep(2500);
-    // 検証: 出品中一覧から消えていること。
-    const stillListed = await scanSellingListForItem(tabId, itemId);
-    if (stillListed) {
-      throw new Error("取消しを確認できませんでした（出品中一覧に残っています）");
+    // 検証は出品中一覧ではなく終了分（落札者なし）で行う。取消しが
+    // 成立すれば必ず終了分に現れるのが正面の証拠で、出品中一覧は
+    // 反映が遅れて残って見えることがある (2026-12-06 実測: A110 の
+    // o1252099813 で 2 回とも取消し自体は成功していたのに、出品中
+    // 一覧の残存表示で失敗と誤報した。ユーザーの指摘どおり)。
+    // 最大 ~90 秒ポーリングして待つ。
+    const appeared = await waitForYahooClosedEntry(tabId, itemId, 90000);
+    if (!appeared) {
+      // 終了分に現れない場合だけ出品中一覧も見る。まだ出品中なら
+      // 取消しは成立していない。一覧からも消えていれば反映遅れと
+      // 判断し、取消し自体は成功・削除だけ未実施で報告する。
+      const stillListed2 = await scanSellingListForItem(tabId, itemId);
+      if (stillListed2) {
+        throw new Error("取消しを確認できませんでした（終了分に現れず、出品中一覧に残っています）");
+      }
+      await postResult(
+        true,
+        "出品を取り消しました: " + itemId + "（終了分で確認できなかったため削除は未実施です。終了分一覧を確認してください）"
+      );
+      return;
     }
     // 後始末: 終了分（落札者なし）一覧からこの行を削除する。失敗しても
     // 下架自体は成功として報告し、文言で警告する (手動削除に回す)。
