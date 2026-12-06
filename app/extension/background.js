@@ -1632,18 +1632,10 @@ async function executeYahooDelistTask(cfg, task) {
     // 最大 ~90 秒ポーリングして待つ。
     const appeared = await waitForYahooClosedEntry(tabId, itemId, 90000);
     if (!appeared) {
-      // 終了分に現れない場合だけ出品中一覧も見る。まだ出品中なら
-      // 取消しは成立していない。一覧からも消えていれば反映遅れと
-      // 判断し、取消し自体は成功・削除だけ未実施で報告する。
-      const stillListed2 = await scanSellingListForItem(tabId, itemId);
-      if (stillListed2) {
-        throw new Error("取消しを確認できませんでした（終了分に現れず、出品中一覧に残っています）");
-      }
-      await postResult(
-        true,
-        "出品を取り消しました: " + itemId + "（終了分で確認できなかったため削除は未実施です。終了分一覧を確認してください）"
-      );
-      return;
+      // 終了分に現れなければ手動確認に回す。出品中一覧へは戻らない
+      // (2026-12-06 ユーザー指示: 件数が多いと全ページ走査に時間が
+      // かかりすぎる。取消しの成否は終了分だけで判定する)。
+      throw new Error("取消しを確認できませんでした（終了分一覧に現れませんでした。手動で確認してください）");
     }
     // 後始末: 終了分（落札者なし）一覧からこの行を削除する。失敗しても
     // 下架自体は成功として報告し、文言で警告する (手動削除に回す)。
