@@ -2912,6 +2912,45 @@ async function scanMercariLiveListings(tabId) {
       complete = true;
       break;
     }
+    // 「もっと見る」ボタン: スクロールでは次が自動で読まれず初回表示の
+    // 50 件で止まる (2026-12-06 実ページで確認: 総数 51 件に対し表示
+    // 50 件、押すと残りがその場で追加され、無くなればボタンが消える)。
+    // 総数に届いていない間はボタンを押してから次ラウンドで読み直す。
+    if (pageTotal == null || byId.size < pageTotal) {
+      const clicked = await chrome.scripting
+        .executeScript({
+          target: { tabId },
+          func: () => {
+            const btns = Array.from(
+              document.querySelectorAll("button, a, [role='button']")
+            );
+            const hit = btns.find((el) => {
+              const st = getComputedStyle(el);
+              if (
+                st.display === "none" ||
+                st.visibility === "hidden" ||
+                !el.getClientRects().length
+              )
+                return false;
+              return (
+                String(el.innerText || "").replace(/\s+/g, " ").trim() ===
+                "もっと見る"
+              );
+            });
+            if (!hit || hit.disabled) return false;
+            hit.scrollIntoView({ block: "center" });
+            hit.click();
+            return true;
+          },
+        })
+        .then((r) => !!(r[0] && r[0].result))
+        .catch(() => false);
+      if (clicked) {
+        stableRounds = 0;
+        await remoteSleep(1600);
+        continue;
+      }
+    }
     if (byId.size === before) {
       stableRounds += 1;
       if (stableRounds >= 2) {
