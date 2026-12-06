@@ -1371,6 +1371,11 @@
           'input[type="hidden"][name*="brand_line_id"], input[type="hidden"][id*="brand_line_id"], input[type="hidden"][name*="series_line_id"], input[type="hidden"][id*="series_line_id"]'
         )
       );
+    const readValues = () =>
+      textInputs()
+        .map((el) => (el.value || "").trim())
+        .filter(Boolean);
+    const hasIds = () => idInputs().some((el) => (el.value || "").trim());
     const wipe = () => {
       for (const el of textInputs()) {
         if (el.value) {
@@ -1383,34 +1388,52 @@
         if (el.value) el.value = "";
       }
     };
-    if (!textInputs().length && !idInputs().length) return null;
-    const present = textInputs()
-      .map((el) => (el.value || "").trim())
-      .filter(Boolean);
-    const hasIds = idInputs().some((el) => (el.value || "").trim());
-    if (!present.length && !hasIds) return null;
-    wipe();
-    await new Promise((r) => setTimeout(r, 1200));
-    if (textInputs().some((el) => (el.value || "").trim())) {
-      wipe();
-      await new Promise((r) => setTimeout(r, 600));
+    // Yahoo のカタログ自動入力はカテゴリ選択後に非同期で入るため、入力が
+    // 全部終わった直後はまだ空で、後から値が入ることがある (2026-12-06
+    // 実測: 入力完了直後は空、数分後の画面では NEC 等が入っていた。手で
+    // 消せば戻らないことも確認済み)。そこで入力完了後に最大約12秒
+    // ポーリングし、値が現れたらその場でクリアする。セクション自体が
+    // 無いフォームでは null (行なし)、現れなければ「自動入力なし」の
+    // 行を残す (無言で終わらせない)。
+    let sawSection = false;
+    const cleared = [];
+    const deadline = Date.now() + 12000;
+    for (;;) {
+      if (textInputs().length || idInputs().length) sawSection = true;
+      const vals = readValues();
+      if (vals.length || hasIds()) {
+        for (const v of vals) if (!cleared.includes(v)) cleared.push(v);
+        wipe();
+        await new Promise((r) => setTimeout(r, 1200));
+        if (readValues().length || hasIds()) {
+          wipe();
+          await new Promise((r) => setTimeout(r, 600));
+        }
+        const left = readValues();
+        if (left.length) {
+          return {
+            label: "ブランド・シリーズ",
+            status: "fail",
+            note:
+              "Yahoo の自動入力をクリアできませんでした: " + left.join(" / "),
+          };
+        }
+        return {
+          label: "ブランド・シリーズ",
+          status: "ok",
+          note:
+            "Yahoo の自動入力をクリアしました" +
+            (cleared.length ? "（" + cleared.join(" / ") + "）" : ""),
+        };
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 800));
     }
-    const left = textInputs()
-      .map((el) => (el.value || "").trim())
-      .filter(Boolean);
-    if (left.length) {
-      return {
-        label: "ブランド・シリーズ",
-        status: "fail",
-        note: "Yahoo の自動入力をクリアできませんでした: " + left.join(" / "),
-      };
-    }
+    if (!sawSection) return null;
     return {
       label: "ブランド・シリーズ",
       status: "ok",
-      note:
-        "Yahoo の自動入力をクリアしました" +
-        (present.length ? "（" + present.join(" / ") + "）" : ""),
+      note: "Yahoo の自動入力はありませんでした",
     };
   }
 
