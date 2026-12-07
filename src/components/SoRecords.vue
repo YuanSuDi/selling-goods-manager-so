@@ -191,10 +191,15 @@
     { value: 'live', label: '出品中' },
     { value: 'sold', label: '已售' },
     { value: 'unlisted', label: '未出品' },
+    { value: 'deleted', label: '已删除' },
     { value: 'paused', label: '暂时停止' },
     { value: 'unknown', label: '待确认' },
   ];
-  const stateColor = (s) => ({ live: 'green', sold: 'blue', unlisted: 'default', paused: 'orange', unknown: 'red' }[s] || 'default');
+  // 雅虎没有「暂时停止」(那是煤炉的暂停), 煤炉下架是暂停不是删除,
+  // 所以按平台过滤状态选项 (2026-12-07 用户指出)。
+  const stateOptionsFor = (platform) =>
+    stateOptions.filter((o) => (platform === 'yahoo' ? o.value !== 'paused' : o.value !== 'deleted'));
+  const stateColor = (s) => ({ live: 'green', sold: 'blue', unlisted: 'default', deleted: 'default', paused: 'orange', unknown: 'red' }[s] || 'default');
   const liveCount = (g) => g.records.filter((r) => r.listing_id && r.listing_state === 'live').length;
 
   // ---- 一键改价: 整组在售出品改成同一价格 ----
@@ -457,7 +462,7 @@
               style="width: 104px"
               @change="(v) => setListingState(record._id, v)"
             >
-              <a-select-option v-for="o in stateOptions" :key="o.value" :value="o.value">
+              <a-select-option v-for="o in stateOptionsFor(record.platform)" :key="o.value" :value="o.value">
                 {{ o.label }}
               </a-select-option>
             </a-select>
@@ -517,8 +522,8 @@
                 >再上架</a-button>
               </a-tooltip>
               <a-tooltip
-                v-if="record.listing_state === 'sold' || record.listing_state === 'unlisted'"
-                title="这条出品已经结束 (已售/未出品) 时用: 复制它生成一条新出品, 新 ID 回填到这条记录上, 继续卖同款补货。"
+                v-if="record.listing_state === 'sold' || record.listing_state === 'unlisted' || record.listing_state === 'deleted'"
+                title="这条出品已经结束 (已售/未出品/已删除) 时用: 复制它生成一条新出品, 新 ID 回填到这条记录上, 继续卖同款补货。"
               >
                 <a-button
                   size="small"
@@ -670,7 +675,7 @@
         </a-select>
         <label>状态</label>
         <a-select v-model:value="editForm.listing_state" style="width: 100%">
-          <a-select-option v-for="o in stateOptions" :key="o.value" :value="o.value">{{ o.label }}</a-select-option>
+          <a-select-option v-for="o in stateOptionsFor(editForm.platform)" :key="o.value" :value="o.value">{{ o.label }}</a-select-option>
         </a-select>
         <label>已售</label>
         <a-input-number v-model:value="editForm.sold_count" :min="0" style="width: 100%" />

@@ -17,7 +17,9 @@
 //     - quota はこのレコードが売ってよい上限（null = 制限なし）。
 //     - auto_delist は自動下架の対象かどうか（レコード単位の opt-in）。
 //     - listing_state は出品ライフサイクル: 'live'（出品中）/ 'sold'
-//       （販売済み・補充待ち）/ 'unlisted'（未出品）/ 'unknown'（要確認）。
+//       （販売済み・補充待ち）/ 'unlisted'（未出品）/ 'deleted'（Yahoo
+//       下架＋終了分削除済み）/ 'paused'（Mercari 一時停止）/ 'unknown'
+//       （要確認）。
 //       確認済みイベントでのみ更新し、state_at にその時刻を持つ。
 //       listed_at は現在の出品が公開された時刻（下架の残存優先順位用）。
 //     - status は従来どおりレコードの健全性（'active' / 'error'）。
@@ -347,7 +349,7 @@ function createInventoryV2(dbs) {
       status: 'active',
       error: null,
       last_processed_sale_item_id: null,
-      listing_state: ['live', 'sold', 'unlisted', 'paused', 'unknown'].includes(data.listing_state)
+      listing_state: ['live', 'sold', 'unlisted', 'deleted', 'paused', 'unknown'].includes(data.listing_state)
         ? data.listing_state
         : 'live',
       listed_at: now,

@@ -115,7 +115,7 @@ function computeHealthIssues(input) {
         suggestion: null,
       })
       missingRecords.push(r)
-    } else if ((r.listing_state === 'sold' || r.listing_state === 'unlisted') && inLive) {
+    } else if ((r.listing_state === 'sold' || r.listing_state === 'unlisted' || r.listing_state === 'deleted') && inLive) {
       issues.push({
         key: platform + '|' + nodeId + '|revived|' + r._id,
         kind: 'revived',

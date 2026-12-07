@@ -96,7 +96,7 @@ function registerInventoryIpc(ctx) {
       if (data.node_id !== undefined) $set.node_id = String(data.node_id || '')
       if (
         data.listing_state !== undefined &&
-        ['live', 'sold', 'unlisted', 'paused', 'unknown'].includes(data.listing_state)
+        ['live', 'sold', 'unlisted', 'deleted', 'paused', 'unknown'].includes(data.listing_state)
       ) {
         $set.listing_state = data.listing_state
         if (data.listing_state !== cur.listing_state) $set.state_at = new Date().toISOString()
@@ -342,7 +342,7 @@ function registerInventoryIpc(ctx) {
   // なる）。値が同じでも判定は走らせる（再判定の受け皿）。
   ipcMain.on('listing_set_state', async (e, data) => {
     const state = (data || {}).state
-    if (!['live', 'sold', 'unlisted', 'unknown', 'paused'].includes(state)) {
+    if (!['live', 'sold', 'unlisted', 'deleted', 'unknown', 'paused'].includes(state)) {
       e.sender.send('listing_result', { ok: false, error: '状態の値が不正です。' })
       return
     }

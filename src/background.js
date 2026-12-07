@@ -517,7 +517,9 @@ function startManagerServer() {
       }
       await inventory.updateListing(record._id, {
         listing_id: null,
-        listing_state: 'unlisted',
+        // Yahoo で終了分まで削除できた場合は「削除済み」(deleted)。
+        // 削除できなかった場合と他プラットフォームは従来どおり未出品。
+        listing_state: task.result.closedDeleted ? 'deleted' : 'unlisted',
         listed_at: null,
         state_at: now,
         error: null,
