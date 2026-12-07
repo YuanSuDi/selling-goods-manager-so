@@ -513,7 +513,7 @@
                 >下架</a-button>
               </a-tooltip>
               <a-tooltip
-                v-if="record.listing_state !== 'live' || (record.platform === 'mercari' && record.listing_id)"
+                v-if="record.listing_state !== 'deleted' && (record.listing_state !== 'live' || (record.platform === 'mercari' && record.listing_id))"
                 title="把这条出品重新上架: 暂停的是原地恢复, 出品 ID 不变。平台上已下架、这里还显示出品中时也能用——程序会先去平台核对, 真在售就什么都不动。"
               >
                 <a-button

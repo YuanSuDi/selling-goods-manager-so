@@ -282,6 +282,12 @@ function registerInventoryIpc(ctx) {
         e.sender.send('listing_result', { ok: false, error: '既に出品中です。' })
         return
       }
+      // 終了分まで削除済みのレコードはシステム再出品が不可能なので
+      // 「再上架」は受け付けない。コピー出品の「补货出品」を使う。
+      if (record.listing_state === 'deleted') {
+        e.sender.send('listing_result', { ok: false, error: '削除済みのレコードは再出品できません。補充出品を使ってください。' })
+        return
+      }
       const task = ctx.createRelistTaskForRecord(record, true, 'manual')
       e.sender.send('list_task_created', { ok: true, task, auto: false })
     } catch (err) {
