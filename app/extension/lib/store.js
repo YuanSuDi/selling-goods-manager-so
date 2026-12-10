@@ -268,7 +268,9 @@
   // SPA の画面遷移でボタンが消えても、監視して自動で復活させる（二重設置はしない）。
   // isActive（任意）: スクリプト自体はサイト全体で読み込まれ、現在の URL が
   // 対象ページのときだけボタンを出し、離れたら取り除く（SPA 遷移対策）。
-  function mountButton(onClick, isActive) {
+  // targets（任意）: コピー先を絞る場合のプラットフォームキー配列
+  // （例: Amazon は ["mercari"] のみ）。省略時は全プラットフォーム。
+  function mountButton(onClick, isActive, targets) {
     const runCopy = () =>
       Promise.resolve()
         .then(onClick)
@@ -344,7 +346,11 @@
       head.textContent = "コピーして出品ページへ：";
       head.style.cssText = "font-size:12px;color:#555;margin:2px 4px 8px;";
       menu.appendChild(head);
-      Object.keys(SELL_URLS).forEach((key) => {
+      const targetKeys = (Array.isArray(targets) && targets.length
+        ? targets
+        : Object.keys(SELL_URLS)
+      ).filter((k) => SELL_URLS[k]);
+      targetKeys.forEach((key) => {
         const item = document.createElement("button");
         item.type = "button";
         item.textContent = "→ " + PLATFORM_NAMES[key] + " に出品";
