@@ -10,15 +10,29 @@
   } from '../store';
 
   const unclaimed = computed(() => healthIssues.value.filter((i) => i.kind === 'unclaimed'));
+  // 按节点过滤未绑定列表 (2026-12-13 So 要望: 全扫之后逐个账号处理)。
+  // 切换过滤时清空勾选, 免得勾了看不见的条目被一键绑定误伤。
+  const nodeFilter = ref('');
+  const filteredUnclaimed = computed(() =>
+    nodeFilter.value
+      ? unclaimed.value.filter((i) => (i.nodeId || '') === nodeFilter.value)
+      : unclaimed.value
+  );
+  watch(nodeFilter, () => {
+    selected.value = new Set();
+    unclaimedPage.value = 1;
+  });
+  // 扫描目标账号: '' = 全部节点 (従来どおり), 指定時はそのノードだけ。
+  const scanNode = ref('');
   // 未绑定列表分页 (一次扫描能有几十条, 全摊开太长)。每条的填写状态
   // 按 issue.key 存在 forms 里, 翻页不会丢。
   const PAGE_SIZE = 10;
   const unclaimedPage = ref(1);
   const pagedUnclaimed = computed(() =>
-    unclaimed.value.slice((unclaimedPage.value - 1) * PAGE_SIZE, unclaimedPage.value * PAGE_SIZE)
+    filteredUnclaimed.value.slice((unclaimedPage.value - 1) * PAGE_SIZE, unclaimedPage.value * PAGE_SIZE)
   );
   watch(unclaimed, (list) => {
-    const max = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+    const max = Math.max(1, Math.ceil(filteredUnclaimed.value.length / PAGE_SIZE));
     if (unclaimedPage.value > max) unclaimedPage.value = max;
     const keys = new Set(list.map((i) => i.key));
     const s = new Set([...selected.value].filter((k) => keys.has(k)));
@@ -129,7 +143,7 @@
   // 扫描编号: 勾选的出品让浏览器逐个打开商品页, 从说明末尾的
   // 「商品番号:XXX」提取编号。一次最多 50 条。
   const scanSelected = () => {
-    const targets = unclaimed.value.filter((i) => selected.value.has(i.key));
+    const targets = filteredUnclaimed.value.filter((i) => selected.value.has(i.key));
     if (!targets.length) return showError('先勾选要扫描编号的出品');
     if (targets.length > 50) showError('一次最多 50 条, 先扫选中的前 50 条');
     startCodeScan(targets.slice(0, 50).map((i) => ({
@@ -208,7 +222,7 @@
     selected.value = s;
   };
   const bindSelected = () => {
-    const targets = unclaimed.value.filter((i) => selected.value.has(i.key));
+    const targets = filteredUnclaimed.value.filter((i) => selected.value.has(i.key));
     if (!targets.length) return showError('先勾选要绑定的出品');
     let ok = 0;
     let noCode = 0;
@@ -260,11 +274,15 @@
 <template>
   <div>
     <div class="toolbar">
-      <a-tooltip title="让每个浏览器节点读取自己账号的在售出品列表, 与记录对比: 没记录的列到下面待绑定, 记录说在售但平台没有的会标出来。">
-        <a-button type="primary" @click="startHealthScan">扫描在售出品</a-button>
+      <a-select v-model:value="scanNode" style="width: 170px">
+        <a-select-option value="">全部账号</a-select-option>
+        <a-select-option v-for="n in nodes" :key="n._id" :value="n._id">{{ nodeLabel(n._id) }}</a-select-option>
+      </a-select>
+      <a-tooltip title="让所选账号的浏览器节点读取在售出品列表, 与记录对比: 没记录的列到下面待绑定, 记录说在售但平台没有的会标出来。选「全部账号」则每个节点都扫。">
+        <a-button type="primary" @click="() => startHealthScan(scanNode)">扫描在售出品</a-button>
       </a-tooltip>
       <span class="hint">
-        扫描会让每个浏览器节点读取自己账号的在售列表 (约 1 分钟)。
+        扫描会让所选账号的浏览器读取在售列表 (约 1 分钟)。
         <span v-if="updatedAt">上次扫描: {{ updatedAt }}</span>
       </span>
       <a-popconfirm
@@ -278,8 +296,12 @@
       </a-popconfirm>
     </div>
 
-    <a-divider orientation="left">未绑定的在售出品 ({{ unclaimed.length }})</a-divider>
+    <a-divider orientation="left">未绑定的在售出品 ({{ filteredUnclaimed.length }}{{ nodeFilter ? ' / 共 ' + unclaimed.length : '' }})</a-divider>
     <div v-if="unclaimed.length" class="bulkbar">
+      <a-select v-model:value="nodeFilter" style="width: 170px" size="small">
+        <a-select-option value="">全部节点</a-select-option>
+        <a-select-option v-for="n in nodes" :key="n._id" :value="n._id">{{ nodeLabel(n._id) }}</a-select-option>
+      </a-select>
       <a-checkbox :checked="pageAllSelected" @change="(e) => togglePageAll(e.target.checked)">全选本页</a-checkbox>
       <a-tooltip title="把勾选的出品按各自那行填的编号/状况一次性绑定成记录; 没填编号或状况的会跳过并计数。">
         <a-button type="primary" size="small" :disabled="!selected.size" @click="bindSelected">
@@ -292,6 +314,7 @@
       <span class="hint">每条用它自己那行填的编号/状况绑定; 编号或状况没填的会跳过。扫描编号从商品说明末尾的「商品番号:/管理番号:」提取, 一次最多 50 条。</span>
     </div>
     <a-empty v-if="!unclaimed.length" description="没有未绑定的出品。先点上面的扫描。" />
+    <a-empty v-else-if="!filteredUnclaimed.length" description="这个节点没有未绑定的出品。" />
     <div v-for="issue in pagedUnclaimed" :key="issue.key" class="issue">
       <div class="issue-main">
         <a-checkbox
@@ -339,9 +362,9 @@
       </div>
     </div>
     <a-pagination
-      v-if="unclaimed.length > PAGE_SIZE"
+      v-if="filteredUnclaimed.length > PAGE_SIZE"
       v-model:current="unclaimedPage"
-      :total="unclaimed.length"
+      :total="filteredUnclaimed.length"
       :page-size="PAGE_SIZE"
       size="small"
       style="margin: 12px 0"

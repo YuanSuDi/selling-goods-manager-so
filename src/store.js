@@ -213,7 +213,7 @@ ipc.on('health_report', (e, report) => {
   healthReport.value = report || null
 })
 ipc.send('health_get')
-export const startHealthScan = () => ipc.send('health_scan_start')
+export const startHealthScan = (nodeId) => ipc.send('health_scan_start', nodeId || '')
 export const dismissHealthIssue = (key) => ipc.send('health_dismiss', key)
 export const clearHealthReport = () => ipc.send('health_clear')
 ipc.on('health_result', (e, result) =>

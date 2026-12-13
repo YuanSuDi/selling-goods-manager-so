@@ -98,11 +98,14 @@ function registerHealthIpc(ctx) {
     sendHealthReport(ctx)
   })
 
-  ipcMain.on('health_scan_start', async (e) => {
+  // nodeId 指定時はそのノードだけスキャンする（2026-12-13 So 要望:
+  // 全アカウントを毎回スキャンしたくない）。省略時は従来どおり全ノード。
+  ipcMain.on('health_scan_start', async (e, nodeId) => {
     try {
       if (!ctx.managerServer) throw new Error('連携サーバが起動していません')
       if (!ctx.inventory) throw new Error('データ層が初期化されていません')
-      const nodes = await ctx.inventory.listNodes()
+      let nodes = await ctx.inventory.listNodes()
+      if (nodeId) nodes = nodes.filter((n) => n._id === nodeId)
       if (!nodes.length) {
         e.sender.send('health_result', { ok: false, error: 'ブラウザノードがまだ登録されていません。' })
         return
