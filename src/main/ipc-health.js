@@ -178,6 +178,23 @@ function registerHealthIpc(ctx) {
     saveReport(ctx, report)
     sendHealthReport(ctx)
   })
+
+  // 扫描結果の全消去（2026-12-13 ユーザー要望）: health-report.json
+  // 自体を削除する（非表示フラグではない）。未绑定リスト・異常警告・
+  // 扫描编号の結果・忽略記録がすべて消え、必要なら再スキャンする。
+  // バインド済みレコードは inventory 側に独立して存在し、この
+  // ファイルを参照しないため影響なし。
+  ipcMain.on('health_clear', () => {
+    try {
+      fs.unlinkSync(reportFilePath(ctx))
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') {
+        // 削除できない場合は空レポートで上書きして実質消去する
+        saveReport(ctx, emptyReport())
+      }
+    }
+    sendHealthReport(ctx)
+  })
 }
 
 module.exports = { registerHealthIpc, applyHealthScanResult, applyCodeScanResult, sendHealthReport }

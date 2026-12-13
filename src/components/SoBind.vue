@@ -4,9 +4,9 @@
   // 定位不到会进「待处理」, 记录本身先建好。
   import { computed, reactive, ref, watch } from 'vue';
   import {
-    healthIssues, healthReport, startHealthScan, dismissHealthIssue,
+    healthIssues, healthReport, startHealthScan, dismissHealthIssue, clearHealthReport,
     conditions, nodes, nodeLabel, platformName, urlClick,
-    soBind, showError, fmtLocal, codeResults, startCodeScan, soState,
+    soBind, showError, showSuccess, fmtLocal, codeResults, startCodeScan, soState,
   } from '../store';
 
   const unclaimed = computed(() => healthIssues.value.filter((i) => i.kind === 'unclaimed'));
@@ -31,6 +31,11 @@
       ? fmtLocal(healthReport.value.updatedAt, true)
       : null
   );
+  const codeResultCount = computed(() => Object.keys(codeResults.value || {}).length);
+  const confirmClearHealth = () => {
+    clearHealthReport();
+    showSuccess('扫描结果已清空。需要时重新扫描。');
+  };
 
   const guessCode = (title) => {
     const m = String(title || '').toUpperCase().match(/[A-Z]{1,3}\d{2,4}/);
@@ -262,6 +267,15 @@
         扫描会让每个浏览器节点读取自己账号的在售列表 (约 1 分钟)。
         <span v-if="updatedAt">上次扫描: {{ updatedAt }}</span>
       </span>
+      <a-popconfirm
+        v-if="updatedAt"
+        :title="`清空全部扫描结果? 未绑定 ${unclaimed.length} 条、异常警告 ${missing.length + revived.length} 条、扫描编号结果 ${codeResultCount} 条将全部删除, 此操作不可逆, 需要时请重新扫描。已绑定的商品记录不受影响。`"
+        ok-text="清空"
+        cancel-text="取消"
+        @confirm="confirmClearHealth"
+      >
+        <a-button danger>清空扫描结果</a-button>
+      </a-popconfirm>
     </div>
 
     <a-divider orientation="left">未绑定的在售出品 ({{ unclaimed.length }})</a-divider>

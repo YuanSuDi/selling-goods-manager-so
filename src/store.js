@@ -215,6 +215,7 @@ ipc.on('health_report', (e, report) => {
 ipc.send('health_get')
 export const startHealthScan = () => ipc.send('health_scan_start')
 export const dismissHealthIssue = (key) => ipc.send('health_dismiss', key)
+export const clearHealthReport = () => ipc.send('health_clear')
 ipc.on('health_result', (e, result) =>
   handleMetaResult(result, '已开始扫描。各浏览器会依次读取在售列表 (约 1 分钟)。')
 )
