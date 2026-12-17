@@ -46,7 +46,9 @@ function createSoDelist(ctx, helpers) {
   async function evaluateSoDelist(code, condId, stock) {
     const out = { created: [], manual: null, excess: 0 }
     if (!ctx.inventory || !ctx.managerServer || !code || !condId) return out
-    if (stock == null || !Number.isFinite(Number(stock))) return out
+    // 只有真数字才算读到了库存: Number('')/Number(false) 都会变成 0,
+    // 守卫必须写死类型, 不给「读不到」任何变成 0 的路径。
+    if (typeof stock !== 'number' || !Number.isFinite(stock)) return out
     const stockNum = Math.max(0, Math.round(Number(stock)))
     // 库存 > 0: 不下架。在售数超过库存是 So 的多账号曝光策略, 不纠正。
     if (stockNum > 0) return out

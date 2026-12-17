@@ -537,7 +537,21 @@ function createSoDoc(ctx, opts) {
     const code = record.product_no
     const condId = record.condition_id
     const hit = state.ledger.find((e) => e.saleKey === saleKey)
-    if (hit) return { status: 'already', stock: hit.after }
+    if (hit) {
+      // 重复卖出报告: 不重复扣减, 但库存以文档现读为准, 不用账本里的
+      // 历史 after 值 —— So 可能已补货并重新上架, 旧的 0 会误下刚补的货。
+      // 现读失败返回 null, 下架评估随之跳过 (找不到库存不能下架)。
+      try {
+        const conditions = await ctx.inventory.listConditions()
+        const loc = await resolveLocation(record, makeClient(), conditions)
+        await persistLocation(record, loc)
+        cacheStock(code, condId, loc.value)
+        saveState(); sendState()
+        return { status: 'already', stock: loc.value }
+      } catch (e) {
+        return { status: 'already', stock: null }
+      }
+    }
     let client
     try {
       client = makeClient()
