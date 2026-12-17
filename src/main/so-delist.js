@@ -2,17 +2,19 @@
 
 // So 分支的下架评估。库存来自腾讯文档 (由 so-doc 读好后传入), 不读本地。
 //
-// 规则 (用户 2026-11-30 为 So 分支定):
-// - 库存剩 1 件时: 该组 (编号+状况) 的其他在售全部下架, 只留最新的一条,
-//   不看自动下架开关。库存 0 件同理, 全下不留。
-//   (曝光式上架的收口: 2 件上 3 平台, 卖掉第一件后自动收拢到最新一条,
-//   防最后一件被多个平台同时卖出。)
-// - 库存 ≥ 2 时: 沿用主线引擎的余量规则 —— 余量 = 在售数 − 库存,
-//   只下「自动下架」开关 ON 的记录 (最旧优先, 保最新, 下够余量为止),
-//   下不完的部分生成手动下架提醒, 不强下。
+// 规则 (2026-12-17 按 So 的实际用法改正, 取代 2026-11-30 的旧规则):
+// - 上架多少个账号/平台都不限制, 在售数超过库存是 So 的故意曝光策略
+//   (慢销品多账号铺货), 程序不纠正、不提醒。超卖风险由 So 自担
+//   (用户 2026-12-17 明确: 不用管超卖问题)。
+// - 只有库存 = 0 时才下架: 该组 (编号+状况) 的在售全部下架,
+//   不看自动下架开关 (So 版该开关已无判定作用, UI 同步隐藏)。
+//   触发点不变 (卖出扣减后 / 手动登记销售后 / 上架成功后 / 巡检),
+//   库存 > 0 时评估直接跳过。库存 0 的评估保留在巡检与上架成功后,
+//   是为了覆盖「文档库存被手动改 0」「库存已 0 又生出新记录」这类
+//   没有卖出事件的情形。
 // - Yahoo 有竞拍的下不了: 扩展侧会中止并回报, 走手动提醒 (主线同款)。
 // - 正在被其他任务 (再出品/下架/再开) 占用的记录不碰; 剩 1 件规则下
-//   这种记录改为生成手动提醒, 保证「只留最新」不会被静默跳过。
+//   这种记录改为生成手动提醒, 保证全下不会被静默跳过。
 //
 // createDelistTaskForRecord / ensureManualDelistEntry 复用主线 delist.js
 // 的实现 (任务形状、手动条目去重都已验证), 由 background 注入。
@@ -46,71 +48,39 @@ function createSoDelist(ctx, helpers) {
     if (!ctx.inventory || !ctx.managerServer || !code || !condId) return out
     if (stock == null || !Number.isFinite(Number(stock))) return out
     const stockNum = Math.max(0, Math.round(Number(stock)))
+    // 库存 > 0: 不下架。在售数超过库存是 So 的多账号曝光策略, 不纠正。
+    if (stockNum > 0) return out
     const records = await ctx.inventory.listListings(code)
     const mine = records.filter((r) => r.condition_id === condId)
     const live = mine.filter((r) => r.listing_id && r.listing_state === 'live')
     if (!live.length) return out
     const busy = busyRecordIds()
 
-    if (stockNum <= 1) {
-      // 剩 1 件 (或 0 件): 只留最新 stockNum 条, 其余全下, 不看开关。
-      const newestFirst = [...live].sort((a, b) => byOldest(b, a))
-      const keep = new Set(newestFirst.slice(0, stockNum).map((r) => r._id))
-      const victims = live.filter((r) => !keep.has(r._id)).sort(byOldest)
-      let blocked = 0
-      for (const rec of victims) {
-        if (busy.has(rec._id)) {
-          blocked += 1
-          continue
-        }
-        try {
-          out.created.push(
-            createDelistTaskForRecord(rec, stockNum === 0 ? 'so-stock0' : 'so-stock1')
-          )
-        } catch (e) {
-          blocked += 1
-        }
+    // 库存 = 0: 全部下架, 不看自动下架开关。被其他任务占用的记录
+    // 暂时下不了, 生成手动提醒, 保证全下不会被静默跳过。
+    let blocked = 0
+    for (const rec of [...live].sort(byOldest)) {
+      if (busy.has(rec._id)) {
+        blocked += 1
+        continue
       }
-      if (blocked > 0) {
-        out.manual = ensureManualDelistEntry({
-          product_no: code,
-          condition_id: condId,
-          platform: mine.length ? mine[0].platform : 'mercari',
-          reason:
-            '文档库存只剩 ' + stockNum + ' 件, 应只保留最新 ' + stockNum +
-            ' 条在售, 但有 ' + blocked + ' 条暂时下不了 (任务进行中或创建失败)。请手动下架多余的出品。',
-        })
-      }
-      out.excess = victims.length
-      return out
-    }
-
-    // 库存 ≥ 2: 主线余量规则。
-    let excess = live.length - stockNum
-    out.excess = Math.max(0, excess)
-    if (excess <= 0) return out
-    const victims = live
-      .filter((r) => r.auto_delist && !busy.has(r._id))
-      .sort(byOldest)
-    for (const rec of victims) {
-      if (excess <= 0) break
       try {
-        out.created.push(createDelistTaskForRecord(rec, 'so-delist'))
-        excess -= 1
+        out.created.push(createDelistTaskForRecord(rec, 'so-stock0'))
       } catch (e) {
-        console.warn('[so-delist] task skipped:', e && e.message)
+        blocked += 1
       }
     }
-    if (excess > 0) {
+    if (blocked > 0) {
       out.manual = ensureManualDelistEntry({
         product_no: code,
         condition_id: condId,
         platform: mine.length ? mine[0].platform : 'mercari',
         reason:
-          '出品中 ' + live.length + ' 件 / 文档库存 ' + stockNum + ' 件, 多 ' + excess +
-          ' 件, 但自动下架的记录不够。请手动下架。',
+          '文档库存已是 0 件, 应全部下架, 但有 ' + blocked +
+          ' 条暂时下不了 (任务进行中或创建失败)。请手动下架。',
       })
     }
+    out.excess = live.length
     return out
   }
 

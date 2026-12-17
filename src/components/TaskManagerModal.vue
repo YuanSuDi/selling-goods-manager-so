@@ -91,6 +91,10 @@
         t.product_no === rec.product_no &&
         (t.status === 'pending' || t.status === 'running')
     );
+  // 一括削除: 表示中フィルタのうち実行中を除いた全件。
+  const bulkDeletable = computed(() => displayTasks.value.filter((t) => t.status !== 'running'));
+  const deleteBulk = () =>
+    window.ipcRenderer.send('tasks_delete_bulk', bulkDeletable.value.map((t) => t.id));
   const stopTask = (rec) => window.ipcRenderer.send('task_stop', rec.id);
   const startTask = (rec) => window.ipcRenderer.send('task_start', rec.id);
   const deleteTask = (rec) => window.ipcRenderer.send('task_delete', rec.id);
@@ -139,6 +143,15 @@
         <span>要対応のみ（手動対応・失敗）</span>
       </span>
       <span class="task-count">{{ displayTasks.length }} 件</span>
+      <a-popconfirm
+        :title="`表示中の ${bulkDeletable.length} 件を削除しますか？（実行中のタスクは除きます）`"
+        ok-text="削除"
+        cancel-text="キャンセル"
+        :disabled="!bulkDeletable.length"
+        @confirm="deleteBulk"
+      >
+        <a-button size="small" danger :disabled="!bulkDeletable.length">一括削除</a-button>
+      </a-popconfirm>
     </div>
     <a-table :dataSource="displayTasks" :columns="taskColumns" :pagination="{ pageSize: 8 }" rowKey="id" size="middle">
       <template #bodyCell="{ column, record }">

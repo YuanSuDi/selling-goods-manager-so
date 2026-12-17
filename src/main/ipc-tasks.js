@@ -67,6 +67,23 @@ function registerTaskIpc(ctx) {
     }
     ctx.sendTaskList()
   })
+
+  // 一括削除 (2026-12-17 So 要望): 表示中フィルタのタスクをまとめて消す。
+  // 実行中のタスクは結果記録を守るため対象外 (フロントでも除外するが、
+  // ここでも二重に弾く)。
+  ipcMain.on('tasks_delete_bulk', (e, taskIds) => {
+    if (!ctx.managerServer || !Array.isArray(taskIds)) return
+    let n = 0
+    for (const taskId of taskIds) {
+      const task = ctx.managerServer.tasks.get(taskId)
+      if (!task || task.status === 'running') continue
+      ctx.managerServer.tasks.delete(taskId)
+      ctx.tasksDb.remove({ id: taskId }, {}, () => {})
+      n += 1
+    }
+    console.log('[manager] tasks bulk deleted:', n)
+    ctx.sendTaskList()
+  })
 }
 
 module.exports = { registerTaskIpc }

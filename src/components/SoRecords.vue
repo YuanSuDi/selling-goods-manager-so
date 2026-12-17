@@ -255,7 +255,7 @@
     const total = liveCount(mlGroup.value) + mlTargets.value.length;
     if (total > stock) {
       return '注意: 在售 ' + liveCount(mlGroup.value) + ' + 新上架 ' + mlTargets.value.length +
-        ' = ' + total + ' 件, 超过文档库存 ' + stock + ' 件, 超出的可能被自动下架。';
+        ' = ' + total + ' 件, 超过文档库存 ' + stock + ' 件。可以上架, 库存卖到 0 时其余账号会全部下架。';
     }
     return '';
   });
@@ -326,11 +326,7 @@
         <a-select-option value="on">自动补货: 开</a-select-option>
         <a-select-option value="off">自动补货: 关</a-select-option>
       </a-select>
-      <a-select v-model:value="delistFilter" style="width: 128px" size="small">
-        <a-select-option value="all">自动下架: 全部</a-select-option>
-        <a-select-option value="on">自动下架: 开</a-select-option>
-        <a-select-option value="off">自动下架: 关</a-select-option>
-      </a-select>
+      <!-- 自动下架筛选已隐藏 (2026-12-17): 该开关不再参与 So 版下架判定 -->
       <a-button v-if="hasFilters || keyword" size="small" type="text" @click="clearFilters">清除筛选</a-button>
     </div>
 
@@ -485,17 +481,8 @@
             </a-tooltip>
           </template>
         </a-table-column>
-        <a-table-column title="自动下架" :width="86">
-          <template #default="{ record }">
-            <a-tooltip title="开: 卖出扣减库存后, 在售条数超过文档库存时, 程序自动下架多余的出品 (保留最新的一条)。">
-              <a-switch
-                :checked="!!record.auto_delist"
-                size="small"
-                @change="(v) => saveListingFlags({ id: record._id, auto_delist: v })"
-              />
-            </a-tooltip>
-          </template>
-        </a-table-column>
+        <!-- 自动下架开关已隐藏 (2026-12-17): So 版下架只看库存是否为 0,
+             该开关不再参与判定。字段保留在记录里, 不再展示。 -->
         <a-table-column title="操作">
           <template #default="{ record }">
             <a-space size="small">
@@ -683,8 +670,6 @@
         <a-input-number v-model:value="editForm.price" :min="1" placeholder="未设置可留空" style="width: 100%" />
         <label>自动补货</label>
         <a-switch v-model:checked="editForm.auto_restock" />
-        <label>自动下架</label>
-        <a-switch v-model:checked="editForm.auto_delist" />
       </div>
       <div class="hint">改了编号或状况后, 程序会重新去文档里定位这一行。已售是这条记录累计卖出的件数。</div>
     </a-modal>

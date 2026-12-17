@@ -142,10 +142,14 @@ function findRowByCode(records, code, idFieldTitle) {
   return found
 }
 
+// 库存单元格读数: 只有真数字才算读到了库存。单元格为空、被填成文本、
+// 或字段缺失时返回 null (读不到), 绝不当 0 —— 文档格式出问题时把
+// 「读不到」误判成库存 0 会触发全组下架 (2026-12-17 用户指示:
+// 找不到库存不能下架)。显式填的 0 是 number_value: 0, 正常读作 0。
 function cellNumber(values, title) {
   const fv = values && values[title]
   if (fv && typeof fv.number_value === 'number') return Math.max(0, Math.round(fv.number_value))
-  return 0
+  return null
 }
 
 // ---- 平台状况 → 状况字典 的识别映射 (按平台分开) ----
@@ -402,13 +406,17 @@ function createSoDoc(ctx, opts) {
           const values = {}
           for (const fv of row.field_values || []) values[fv.field] = fv
           if (fieldText(values[state.settings.idField]).trim() === code) {
+            const value = cellNumber(values, field.field_title)
+            if (value == null) {
+              throw soError('no-stock-value', '子表「' + stored.sheetTitle + '」编号 ' + code + ' 的库存单元格不是数字 (空或格式有问题), 无法确认库存')
+            }
             state.sheetOf[code] = { sheetId: stored.sheetId, sheetTitle: stored.sheetTitle }
             return {
               sheetId: stored.sheetId,
               sheetTitle: stored.sheetTitle,
               recordId: row.record_id,
               field,
-              value: cellNumber(values, field.field_title),
+              value,
             }
           }
         }
@@ -430,12 +438,16 @@ function createSoDoc(ctx, opts) {
         if (!field) {
           throw soError('no-column', '子表「' + info.sheetTitle + '」里没有这个状况的列 (未映射)')
         }
+        const value = cellNumber(hit.values, field.field_title)
+        if (value == null) {
+          throw soError('no-stock-value', '子表「' + info.sheetTitle + '」编号 ' + code + ' 的库存单元格不是数字 (空或格式有问题), 无法确认库存')
+        }
         return {
           sheetId: info.sheetId,
           sheetTitle: info.sheetTitle,
           recordId: hit.record.record_id,
           field,
-          value: cellNumber(hit.values, field.field_title),
+          value,
         }
       }
     }
@@ -583,7 +595,10 @@ function createSoDoc(ctx, opts) {
     }
   }
 
-  // ---- 分组下架评估: 库存已知就用已知的, 否则现读, 再不行用缓存 ----
+  // ---- 分组下架评估: 只用刚扣完的库存 (stockHint) 或现读的库存 ----
+  // 现读失败 (文档格式问题/定位失败) 就跳过评估, 绝不用缓存库存授权
+  // 下架 —— 缓存可能是文档坏掉之前的值 (2026-12-17 用户指示:
+  // 找不到库存不能下架)。缓存只供 UI 显示。
   async function evaluateGroup(code, condId, stockHint) {
     let stock = stockHint != null ? stockHint : null
     if (stock == null) {
@@ -594,10 +609,6 @@ function createSoDoc(ctx, opts) {
         } catch (e) {
           stock = null
         }
-      }
-      if (stock == null) {
-        const c = state.stockCache[code + '|' + condId]
-        stock = c ? c.stock : null
       }
     }
     if (stock == null) return { skipped: true }
