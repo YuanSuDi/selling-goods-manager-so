@@ -329,13 +329,21 @@
     return out;
   }
 
+  // og:title は「商品名 by メルカリ」形式でサイト名が付く。兜底で使った
+  // ときだけ末尾のサイト名を取り除く（h1 由来のタイトルには触らない）。
+  function stripMercariSuffix(t) {
+    if (!t) return t;
+    const s = String(t).replace(/\s*(?:by|[-–—|])\s*メルカリ\s*$/i, "").trim();
+    return s || t;
+  }
+
   function extractFromDom() {
     const imgs = [];
     document
       .querySelectorAll('img[src*="static.mercdn.net"]')
       .forEach((img) => imgs.push(img.getAttribute("src")));
     return {
-      title: FC.dom.text(["h1"]) || FC.dom.meta("og:title"),
+      title: FC.dom.text(["h1"]) || stripMercariSuffix(FC.dom.meta("og:title")),
       description: FC.dom.text(['[data-testid="description"]', '[class*="description"]']),
       price: FC.parsePrice(
         FC.dom.text(['[data-testid="price"]', '[class*="itemPrice"]', '[class*="Price"]'])
@@ -419,7 +427,26 @@
     return map;
   }
 
+  // Mercari の商品ページは JS レンダリングで、読み込み直後は骨格画面の
+  // まま h1 や説明・価格要素がまだ無い（2026-12-18 実測: 数秒遅れて
+  // 出現）。タスク経由のコピーはページ完了直後に走るため、そのまま
+  // 抽出すると og:title 兜底（"by メルカリ" 付き）に落ちる。内容が
+  // 揃うまで待ってから抽出する。手動コピー時は既に描画済みで即通過。
+  async function waitForItemContent(timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const h1 = FC.dom.text(["h1"]);
+      const hasBody =
+        document.querySelector('[data-testid="description"]') ||
+        document.querySelector('[data-testid="price"]');
+      if (h1 && hasBody) return true;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    return false;
+  }
+
   async function handleCopy() {
+    await waitForItemContent(10000);
     let jsonData = null;
     try {
       jsonData = extractFromNextData();
