@@ -22,29 +22,15 @@
   const norm = (s) => FF.normalizeText(s || "");
   const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // 説明の末尾へ「管理No：<code>」を引き継ぐ（管理プログラムの商品番号）。
-  // 既に同じ番号が末尾にあればそのまま、別の番号があれば付け替える。
-  // Mercari の説明は 1000 文字まで。足すと超える場合は本文の末尾を削って
-  // 管理No の行を優先する（実測で 1007/1000 になり出品が止まったため）。
+  // Mercari の説明は 1000 文字まで。超える場合は末尾を削る
+  // （実測で 1007/1000 になり出品が止まったため）。
+  // 以前は管理No 行を末尾へ自動追加していたが、説明に既に商品番号が
+  // ある出品で二重表示になるため 2026-12-18 に廃止した（ユーザー指示）。
   const DESC_MAX = 1000;
-  let codeLineTrimmed = false;
-  function ensureCodeLine(text, code) {
-    codeLineTrimmed = false;
+  function trimDescription(text) {
     const base = text == null ? "" : String(text);
-    if (!code) return base;
-    const tail = base.match(/\n*\s*管理\s*No[:：]?\s*(\S+)\s*$/);
-    if (tail && tail[1] === code && base.length <= DESC_MAX) return base;
-    const cleaned = base
-      .replace(/\n*\s*管理\s*No[:：]?\s*\S+\s*$/, "")
-      .replace(/\s+$/g, "");
-    const suffix = "\n\n管理No：" + code;
-    const room = DESC_MAX - suffix.length;
-    let body = cleaned;
-    if (body.length > room) {
-      body = body.slice(0, room).replace(/\s+$/g, "");
-      codeLineTrimmed = true;
-    }
-    return body + suffix;
+    if (base.length <= DESC_MAX) return { text: base, trimmed: false };
+    return { text: base.slice(0, DESC_MAX).replace(/\s+$/g, ""), trimmed: true };
   }
 
   // 誤クリック防止（v0.7.3）: ファイル入力を含む要素や「画像を選択」系の
@@ -872,11 +858,9 @@
       note: titleOk ? undefined : data.title ? "入力欄が見つかりませんでした" : "コピー元にタイトルがありません",
     });
 
-    // 商品の説明（管理Noがあれば末尾へ自動で引き継ぐ）
-    let descText = data.description;
-    if (data.inventoryCode) {
-      descText = ensureCodeLine(descText, data.inventoryCode);
-    }
+    // 商品の説明（1000文字を超える場合のみ末尾を削る）
+    const desc = trimDescription(data.description);
+    const descText = desc.text;
     const descOk = FF.fillText(
       [
         'textarea[name="description"]',
@@ -887,22 +871,16 @@
       ["商品の説明", "説明"],
       descText
     );
-    if (data.inventoryCode) {
-      lines.push({
-        label: "管理No",
-        status: "ok",
-        note:
-          data.inventoryCode +
-          "（説明の末尾に自動で入ります）" +
-          (codeLineTrimmed
-            ? " ※1000文字に収めるため本文末尾を少し削りました"
-            : ""),
-      });
-    }
     lines.push({
       label: "商品の説明",
       status: descOk ? "ok" : "fail",
-      note: descOk ? undefined : data.description ? "入力欄が見つかりませんでした" : "コピー元に説明がありません",
+      note: descOk
+        ? desc.trimmed
+          ? "1000文字を超えたため末尾を削りました"
+          : undefined
+        : data.description
+          ? "入力欄が見つかりませんでした"
+          : "コピー元に説明がありません",
     });
 
     // 販売価格
