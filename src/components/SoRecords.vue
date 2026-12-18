@@ -202,16 +202,33 @@
   const stateColor = (s) => ({ live: 'green', sold: 'blue', unlisted: 'default', deleted: 'default', paused: 'orange', unknown: 'red' }[s] || 'default');
   const liveCount = (g) => g.records.filter((r) => r.listing_id && r.listing_state === 'live').length;
 
-  // ---- 一键改价: 整组在售出品改成同一价格 ----
-  const priceInputs = reactive({});
-  const changeGroupPrice = (g) => {
-    const price = Math.round(Number(priceInputs[g.key]));
+  // ---- 一键改价: 弹窗勾选要改的账号 (默认全选), 只给勾选的在售记录建任务 ----
+  const pcOpen = ref(false);
+  const pcGroup = ref(null);
+  const pcChecked = ref({});
+  const pcPrice = ref(null);
+  const pcLiveRecords = computed(() =>
+    pcGroup.value
+      ? pcGroup.value.records.filter((r) => r.listing_id && r.listing_state === 'live')
+      : []
+  );
+  const pcSelectedIds = computed(() =>
+    pcLiveRecords.value.filter((r) => pcChecked.value[r._id]).map((r) => r._id)
+  );
+  const openPriceChange = (g) => {
+    const live = g.records.filter((r) => r.listing_id && r.listing_state === 'live');
+    if (!live.length) return showError('这个商品没有在售出品');
+    pcGroup.value = g;
+    pcChecked.value = Object.fromEntries(live.map((r) => [r._id, true]));
+    pcPrice.value = null;
+    pcOpen.value = true;
+  };
+  const confirmPriceChange = () => {
+    const price = Math.round(Number(pcPrice.value));
     if (!Number.isFinite(price) || price <= 0) return showError('先填新价格');
-    const ids = g.records
-      .filter((r) => r.listing_id && r.listing_state === 'live')
-      .map((r) => r._id);
-    if (!ids.length) return showError('这个商品没有在售出品');
-    soPriceChange(ids, price);
+    if (!pcSelectedIds.value.length) return showError('先勾选要改价的账号');
+    soPriceChange(pcSelectedIds.value, price);
+    pcOpen.value = false;
   };
   const stockAge = (g) => {
     const cache = (soState.value && soState.value.stockCache) || {};
@@ -396,26 +413,9 @@
         <a-tooltip title="把这组 (编号+状况) 已有的出品复制发布到其他账号, 每个账号生成一条新记录; 某账号已有在售时会跳过它。模板取该平台的第一条在售出品。">
           <a-button size="small" @click="openMultiList(g)">上架到其他账号</a-button>
         </a-tooltip>
-        <span class="pricebox">
-          <a-input-number
-            v-model:value="priceInputs[g.key]"
-            :min="1"
-            placeholder="新价格 ¥"
-            size="small"
-            style="width: 110px"
-          />
-          <a-tooltip title="把这组所有在售出品的价格改成左边输入的价格, 逐条去平台执行; 雅虎有入札的改不了, 会报错留在记录上。">
-            <a-popconfirm
-              :title="`把这个商品的 ${liveCount(g)} 条在售出品都改成 ¥${priceInputs[g.key]}? (Yahoo 有入札的改不了, 会报错)`"
-              ok-text="改价"
-              cancel-text="取消"
-              :disabled="!priceInputs[g.key]"
-              @confirm="changeGroupPrice(g)"
-            >
-              <a-button size="small" :disabled="!priceInputs[g.key]">一键改价</a-button>
-            </a-popconfirm>
-          </a-tooltip>
-        </span>
+        <a-tooltip title="勾选账号批量改价: 只改勾选账号的在售出品, 逐条去平台执行; 雅虎有入札的改不了, 会报错留在记录上。">
+          <a-button size="small" :disabled="!liveCount(g)" @click="openPriceChange(g)">一键改价</a-button>
+        </a-tooltip>
       </div>
 
       <a-table
@@ -615,6 +615,40 @@
     </a-modal>
 
     <a-modal
+      v-model:open="pcOpen"
+      title="一键改价"
+      ok-text="开始改价"
+      cancel-text="取消"
+      :ok-button-props="{ disabled: !pcSelectedIds.length || !pcPrice }"
+      @ok="confirmPriceChange"
+    >
+      <div v-if="pcGroup">
+        <div class="ml-head">
+          <span class="code">{{ pcGroup.code }}</span>
+          <a-tag color="purple">{{ conditionName(pcGroup.condId) }}</a-tag>
+          <span class="hint">只改勾选账号的在售出品, 逐条去平台执行; 雅虎有入札的改不了, 会报错留在记录上。</span>
+        </div>
+        <div class="pc-price">
+          <span>新价格 ¥</span>
+          <a-input-number v-model:value="pcPrice" :min="1" placeholder="新价格 ¥" style="width: 140px" />
+          <span class="hint">已选 {{ pcSelectedIds.length }} / {{ pcLiveRecords.length }} 条</span>
+        </div>
+        <div class="pc-list">
+          <a-checkbox
+            v-for="r in pcLiveRecords"
+            :key="r._id"
+            :checked="!!pcChecked[r._id]"
+            @change="(e) => (pcChecked[r._id] = e.target.checked)"
+          >
+            <a-tag :color="r.platform === 'yahoo' ? 'gold' : 'cyan'">{{ platformName(r.platform) }}</a-tag>
+            {{ nodeLabel(r.node_id) }}
+            <span class="hint">{{ r.listing_id }} · 现价 {{ r.price ? '¥' + Number(r.price).toLocaleString('ja-JP') : '—' }}</span>
+          </a-checkbox>
+        </div>
+      </div>
+    </a-modal>
+
+    <a-modal
       v-model:open="cpOpen"
       title="复制出品"
       ok-text="开始复制"
@@ -764,6 +798,17 @@
   align-items: center;
   gap: 6px;
   margin-left: auto;
+}
+.pc-price {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+}
+.pc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .ml-head {
   display: flex;
