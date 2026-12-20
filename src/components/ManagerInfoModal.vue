@@ -1,6 +1,6 @@
 <script setup>
   import { ref, reactive, watch } from 'vue';
-  import { mgrInfoFlag, mgrInfo, nodes, renameNode, deleteNodeById, saveExtDeployPaths, nodeOnline, migrateNode } from '../store';
+  import { mgrInfoFlag, mgrInfo, nodes, renameNode, deleteNodeById, saveExtDeployPaths, saveLanListen, nodeOnline, migrateNode } from '../store';
 
   const extPathsText = ref('');
   const syncExtDraft = () => {
@@ -51,6 +51,19 @@
       <a-descriptions-item label="状態">{{ mgrInfo.running ? '起動中' : '未起動' }}</a-descriptions-item>
     </a-descriptions>
     <p class="mgr-note">拡張機能（フリマコピー）のポップアップ「出品管理プログラム連携」に、同じトークンを入力して有効にしてください。</p>
+
+    <h4 class="nodes-title">局域网节点连接（LAN）</h4>
+    <p class="mgr-note" style="margin: 0 0 8px;">开启后，同一局域网内其他电脑上的扩展可以连接本管理器作为节点（主机唯一连文档、唯一减库存，上架机只跑扩展）。开启后需重启管理器生效；首次开启时 Windows 防火墙弹窗请选择允许专用网络。所有请求仍需上面的トークン。</p>
+    <div style="display: flex; gap: 8px; align-items: center;">
+      <a-switch :checked="!!mgrInfo.lanListen" @change="(v) => saveLanListen(v)" />
+      <span>{{ mgrInfo.lanActive ? 'LAN 已开启（监听中）' : 'LAN 未开启' }}</span>
+    </div>
+    <p v-if="mgrInfo.lanRestartRequired" class="mgr-note" style="color: #b45309;">设置已保存，重启管理器后生效。</p>
+    <p v-if="mgrInfo.lanError" class="mgr-note" style="color: #dc2626;">{{ mgrInfo.lanError }}</p>
+    <p v-if="mgrInfo.lanActive && (mgrInfo.lanAddresses || []).length" class="mgr-note">
+      上架机扩展里填的连接地址：
+      <span v-for="addr in mgrInfo.lanAddresses" :key="addr" class="token" style="margin-right: 10px;">http://{{ addr }}:{{ mgrInfo.port }}</span>
+    </p>
 
     <h4 class="nodes-title">拡張機能の配置先</h4>
     <p class="mgr-note" style="margin: 0 0 8px;">同梱の拡張機能は、起動時に正規フォルダ（{{ mgrInfo.extCanonicalPath || '—' }}／配置済み v{{ mgrInfo.extVersion || '—' }}）へ自動配置されます。Chrome で読み込んでいるフォルダが別の場所にある場合は、1行に1つずつフルパスを書いて保存してください（保存すると即配置します）。空にすると正規フォルダのみへの配置になります。</p>

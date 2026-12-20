@@ -432,16 +432,27 @@
   // 出現）。タスク経由のコピーはページ完了直後に走るため、そのまま
   // 抽出すると og:title 兜底（"by メルカリ" 付き）に落ちる。内容が
   // 揃うまで待ってから抽出する。手動コピー時は既に描画済みで即通過。
+  // 判定は要素の存在ではなく抽出と同じ選択子で読んだ文字と、描画済み
+  // 商品画像の有無（2026-12-19 監査で強化。骨格の空容器や画像遅延で
+  // 早抜けしないため）。So 版へ 2026-12-20 同步（v0.1.62 / ext 0.12.117）。
   async function waitForItemContent(timeoutMs) {
     const deadline = Date.now() + timeoutMs;
+    let missing = [];
     while (Date.now() < deadline) {
       const h1 = FC.dom.text(["h1"]);
-      const hasBody =
-        document.querySelector('[data-testid="description"]') ||
-        document.querySelector('[data-testid="price"]');
-      if (h1 && hasBody) return true;
+      const desc = FC.dom.text(['[data-testid="description"]', '[class*="description"]']);
+      const price = FC.dom.text(['[data-testid="price"]', '[class*="itemPrice"]', '[class*="Price"]']);
+      const hasImage = renderedPhotoUrls().size > 0;
+      missing = [];
+      if (!h1) missing.push("h1");
+      if (!desc && !price) missing.push("description/price");
+      if (!hasImage) missing.push("images");
+      if (!missing.length) return true;
       await new Promise((r) => setTimeout(r, 300));
     }
+    console.warn(
+      "[FurimaCopy] Mercari 商品内容の描画待ちがタイムアウト: 不足=" + missing.join(",")
+    );
     return false;
   }
 

@@ -22,6 +22,7 @@ function createProtocol(scheme) {
 }
 import axios from 'axios';
 import path from 'path';
+import os from 'os';
 import puppeteer from 'puppeteer-core';
 import crypto from 'crypto';
 import { createManagerServer } from './manager-server';
@@ -78,7 +79,7 @@ function reportImageWorkflowError(sender, operation, error) {
 // （拡張機能のポップアップに同じトークンを入力して使う）。
 // タスクは tasks.db にも保存し、再起動時に pending 分を復元する。
 let managerServer = null
-let managerInfo = { port: 17342, token: '', running: false }
+let managerInfo = { port: 17342, token: '', running: false, lanListen: false, lanActive: false, lanError: null, lanAddresses: [], lanRestartRequired: false }
 
 // ---- 同梱拡張の配置（v0.2.18） ------------------------------------------
 // インストール済みアプリに同梱された FurimaCopy 拡張（app/extension）を、
@@ -384,6 +385,29 @@ function startManagerServer() {
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2))
   }
   managerInfo = { port: cfg.port || 17342, token: cfg.token, running: false }
+  // LAN ノード接続 (v0.1.62): lanListen=true で 0.0.0.0 に bind し、
+  // 別 PC の拡張ノードを受け付ける。token が空のときは LAN を開かず
+  // ループバックのままにする (認証素通り防止。token は上で自動生成
+  // されるため通常は起きないが、手編集された設定への防御)。
+  const lanListen = !!cfg.lanListen
+  managerInfo.lanListen = lanListen
+  managerInfo.lanActive = false
+  managerInfo.lanError = null
+  managerInfo.lanAddresses = []
+  try {
+    const nets = os.networkInterfaces()
+    for (const name of Object.keys(nets)) {
+      for (const net of nets[name] || []) {
+        if (net.family === 'IPv4' && !net.internal) {
+          managerInfo.lanAddresses.push(net.address)
+        }
+      }
+    }
+  } catch (e) { /* 住所一覧は表示用。取れなくても本体は動く */ }
+  const bindHost = lanListen && cfg.token ? '0.0.0.0' : '127.0.0.1'
+  if (lanListen && !cfg.token) {
+    managerInfo.lanError = 'トークンが空のため LAN 接続を開けませんでした'
+  }
   // 同梱拡張の配置（v0.2.18）: 配置先は manager.json の extPaths（モーダル
   // から手入力可能）。未設定なら従来の 2 フォルダを既定値にする。
   currentExtDeployPaths = Array.isArray(cfg.extPaths)
@@ -456,7 +480,7 @@ function startManagerServer() {
         } else refreshRenderer()
         return
       }
-      await inventory.updateListing(record._id, {
+      const mercariPatch = {
         listing_id: parseListingId('mercari', listingUrl),
         listing_url: listingUrl,
         error: null,
@@ -466,7 +490,14 @@ function startManagerServer() {
         fresh_listing: true,
         listed_at: new Date().toISOString(),
         state_at: new Date().toISOString(),
-      })
+      }
+      // 検証済み実価格があれば記録価格を実価格で上書きする (v0.1.62)。
+      // 建記録時の継承価格は出品前の表示用で、live 後の正は実価格。
+      // Yahoo は開始価格/即決価格の意味が未定のため本輪では書かない。
+      if (task.result.actualPrice != null && Number(task.result.actualPrice) > 0) {
+        mercariPatch.price = Math.round(Number(task.result.actualPrice))
+      }
+      await inventory.updateListing(record._id, mercariPatch)
       if (isDefaultRecord) {
         db.update(
           { product_no: record.product_no },
@@ -612,8 +643,15 @@ function startManagerServer() {
             error: task.result && task.result.ok ? null : (task.result && task.result.message) || '改价失败',
           }
           // 改价成功したらレコードの価格も新しい価格に更新する。
-          if (task.result && task.result.ok && task.newPrice != null && Number(task.newPrice) > 0) {
-            upd.price = Math.round(Number(task.newPrice))
+          // 検証済み実価格 (actualPrice) があればそれを正とする。
+          if (task.result && task.result.ok) {
+            const verified =
+              task.result.actualPrice != null && Number(task.result.actualPrice) > 0
+                ? Math.round(Number(task.result.actualPrice))
+                : task.newPrice != null && Number(task.newPrice) > 0
+                  ? Math.round(Number(task.newPrice))
+                  : null
+            if (verified != null) upd.price = verified
           }
           await inventory.updateListing(record._id, upd).catch(() => {})
           sendInventoryMeta()
@@ -938,6 +976,8 @@ function startManagerServer() {
   managerServer = createManagerServer({
     port: managerInfo.port,
     token: managerInfo.token,
+    // 同時実行ノード数の上限 (v0.1.62)。manager.json で調整可能。
+    maxConcurrentNodes: cfg.maxConcurrentNodes != null ? Number(cfg.maxConcurrentNodes) : 4,
     imageRoots: [],
     onTaskCreated: persistTask,
     onTaskResult: handleTaskResult,
@@ -965,9 +1005,10 @@ function startManagerServer() {
       return r
     },
   })
-  managerServer.listen().then(() => {
+  managerServer.listen(bindHost).then(() => {
     managerInfo.running = true
-    console.log('[manager] listening on 127.0.0.1:' + managerInfo.port)
+    managerInfo.lanActive = bindHost === '0.0.0.0'
+    console.log('[manager] listening on ' + bindHost + ':' + managerInfo.port)
     // 全状態のタスクを復元する（claim できるのは pending のみ）。
     // タスク管理画面で履歴も見られるようにするため。
     tasksDb.find({}, (err, docs) => {
@@ -1386,6 +1427,30 @@ async function createWindow() {
     }
     deployBundledExtension()
     managerInfo.extVersion = deployedExtVersion
+    e.sender.send('manager_info', managerInfo)
+  })
+
+  // LAN ノード接続スイッチの保存 (v0.1.62)。bind は起動時に決まる
+  // ため、保存だけでは切り替わらない。再起動が必要な旨を managerInfo
+  // に載せてモーダル側で案内する (熱切替は既存接続の扱いが増える
+  // ため見送り。再起動 1 回で済む運用に倒す)。
+  ipcMain.on('set_lan_listen', (e, enabled) => {
+    const on = !!enabled
+    managerInfo.lanListen = on
+    managerInfo.lanRestartRequired = on !== !!managerInfo.lanActive
+    try {
+      const cfgPath = path.join(userDataDir, 'manager.json')
+      let cfg = {}
+      try {
+        cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+      } catch (err) { /* 読めなければ新規扱い */ }
+      if (!cfg.token) cfg.token = managerInfo.token
+      if (!cfg.port) cfg.port = managerInfo.port
+      cfg.lanListen = on
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2))
+    } catch (err) {
+      console.warn('[manager] failed to save lanListen:', err && err.message)
+    }
     e.sender.send('manager_info', managerInfo)
   })
 

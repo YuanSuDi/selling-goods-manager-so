@@ -230,16 +230,26 @@
     if (!selectEl || selectEl.tagName !== "SELECT") return false;
     const cands = (candidateTexts || []).map(normalizeText).filter(Boolean);
     if (!cands.length) return false;
-    for (const opt of Array.from(selectEl.options)) {
-      if (!opt.value) continue; // 「選択してください」等のプレースホルダは飛ばす
-      const ot = normalizeText(opt.textContent);
-      if (!ot) continue;
-      for (const c of cands) {
-        if (ot === c || ot.includes(c) || c.includes(ot)) {
-          setNativeValue(selectEl, opt.value);
-          console.log(LOG, "trySelectByText matched:", opt.textContent, "in", selectEl);
-          return true;
-        }
+    const opts = Array.from(selectEl.options)
+      .filter((opt) => opt.value) // 「選択してください」等のプレースホルダは飛ばす
+      .map((opt) => ({ opt, ot: normalizeText(opt.textContent) }))
+      .filter((x) => x.ot);
+    // 第 1 パス: 完全一致を全候補・全選択肢で最優先する。
+    // 包含一致を先にやると、候補「未使用に近い」に対して先頭の選択肢
+    // 「未使用」が部分一致で誤爆する（2026-11-26 実バグ）。
+    for (const { opt, ot } of opts) {
+      if (cands.some((c) => ot === c)) {
+        setNativeValue(selectEl, opt.value);
+        console.log(LOG, "trySelectByText matched (exact):", opt.textContent, "in", selectEl);
+        return true;
+      }
+    }
+    // 第 2 パス: 表記ゆれ吸収のための包含一致（クロスプラットフォーム用）。
+    for (const { opt, ot } of opts) {
+      if (cands.some((c) => ot.includes(c) || c.includes(ot))) {
+        setNativeValue(selectEl, opt.value);
+        console.log(LOG, "trySelectByText matched (partial):", opt.textContent, "in", selectEl);
+        return true;
       }
     }
     console.log(LOG, "trySelectByText: no option matched", candidateTexts);
@@ -711,11 +721,21 @@
           const FC = window.FurimaCopy;
           if (!FC || !FC.readAutoFillRequest) return;
           const req = await FC.readAutoFillRequest();
-          // 管理プログラムの Mercari タスクは background から対象タブへ直接送る。
-          // グローバル要求を残した旧バージョンのタスクも別タブで消費しない。
-          if (req && req.managerTaskId && req.target === "mercari") return;
+          // 管理プログラムのタスクは background から対象タブへ直接送る
+          // (Mercari/Yahoo とも v0.1.62)。managerTaskId 付き要求は
+          // 手動 watcher の管轄外。旧バージョンが残した要求も消費しない。
+          if (req && req.managerTaskId) return;
           if (!req || req.target !== autoTarget || req.status !== "ready") return;
           if (Date.now() - (req.at || 0) > 3 * 60 * 1000) return;
+          // 管理タスク実行中は手動の自動入力を消費しない (v0.1.62)。
+          // 自分の手動コピーのロック (manualCopy) のときだけ進む。
+          let pw = null;
+          try {
+            pw = await chrome.runtime.sendMessage({ type: "FurimaPageWorkCheck" });
+          } catch (e) {
+            pw = null;
+          }
+          if (pw && pw.busy && pw.owner !== "manualCopy") return;
           // 「ユーザーが入力ボタンを押せる状態」まで待つ（v0.7.15）。
           // 手動の入力ボタンは元々うまくいくのに自動入力だけ画像が消えたのは、
           // ページ初期化の途中で実行し、初期化や画面遷移に画像を取りこぼして
@@ -780,7 +800,21 @@
         "cursor:pointer",
         "box-shadow:0 4px 14px rgba(0,0,0,0.35)",
       ].join(";");
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
+        // 管理タスク実行中は手動入力を止める (v0.1.62)。staging が
+        // タスクのものに差し替わっている可能性があるため。
+        let pw = null;
+        try {
+          pw = await chrome.runtime.sendMessage({ type: "FurimaPageWorkCheck" });
+        } catch (e) {
+          pw = null;
+        }
+        if (pw && pw.busy && pw.owner !== "manualCopy") {
+          if (window.FurimaCopy && window.FurimaCopy.ui) {
+            window.FurimaCopy.ui.showToast("管理タスクが実行中です。完了してから入力してください");
+          }
+          return;
+        }
         Promise.resolve()
           .then(onClick)
           .catch((err) => {

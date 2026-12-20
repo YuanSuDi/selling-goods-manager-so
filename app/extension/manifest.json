@@ -161,6 +161,9 @@
     "https://api.github.com/*",
     "http://127.0.0.1/*"
   ],
+  "optional_host_permissions": [
+    "http://*/*"
+  ],
   "manifest_version": 3,
   "name": "フリマコピー（自作）",
   "permissions": [
@@ -169,5 +172,5 @@
     "alarms",
     "scripting"
   ],
-  "version": "0.12.116"
+  "version": "0.12.117"
 }

@@ -160,6 +160,12 @@ let recaptureRunning = false;
 
 async function recaptureImages(itemUrl) {
   if (recaptureRunning) return { ok: false, error: "再取込を実行中です" };
+  // 管理タスク/スキャンとページ作業が競合する間は再取込しない
+  // (v0.1.62)。呼び出し側 filler は取込失敗として扱い、既存の
+  // 画像なし継続経路に倒れる。
+  if (!acquirePageWork("recapture")) {
+    return { ok: false, error: "他のページ作業が実行中のため画像の再取込を延期しました" };
+  }
   recaptureRunning = true;
   const stopKeepAlive = startKeepAlive();
   try {
@@ -197,6 +203,7 @@ async function recaptureImages(itemUrl) {
   } finally {
     stopKeepAlive();
     recaptureRunning = false;
+    releasePageWork("recapture");
   }
 }
 
@@ -244,6 +251,67 @@ const MANAGER_SELL_URLS = {
 let managerRunning = false;
 let soldScanRunning = false;
 let yahooScanRunning = false;
+// ページを開く処理 (管理タスク / 定期スキャン / 画像再取込 /
+// Yahoo 一括再出品) は同一プロファイル内で同時に走らせない
+// (v0.1.62)。所有者ロックで保証する: 各入口は await より前に
+// 同期的に acquirePageWork を取る (JS は単一スレッドのため
+// チェックと確保の間に割込みは入らない)。タスクが成功/失敗で
+// 終わるまでロックは解放されず、その間スキャンは次回へ回る
+// (スキャンの売出報告は次回スキャンで再検出されるため失われ
+// ない)。各 *Running フラグは自動更新の空き判定用に併せて維持
+// するが、排他の権威はこのロックにある。
+let pageWorkOwner = null;
+function acquirePageWork(name) {
+  if (pageWorkOwner) return false;
+  pageWorkOwner = name;
+  return true;
+}
+function releasePageWork(name) {
+  if (pageWorkOwner === name) pageWorkOwner = null;
+}
+function pageWorkBusy(except) {
+  return !!pageWorkOwner && pageWorkOwner !== except;
+}
+// 手動コピーのロック (v0.1.62): コピー開始で取得し、入力完了
+// (lastFillReport) で解放する。単槽位 staging をタスクと奪い
+// 合わないため。放置された場合に備え 3 分で自動解放する
+// (手動自動入力の監視窓と同じ長さ)。
+let manualCopyLockTimer = null;
+function releaseManualCopyLock() {
+  if (manualCopyLockTimer) {
+    clearTimeout(manualCopyLockTimer);
+    manualCopyLockTimer = null;
+  }
+  releasePageWork("manualCopy");
+}
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") return;
+  if (changes.lastFillReport && pageWorkOwner === "manualCopy") {
+    releaseManualCopyLock();
+  }
+});
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message.type !== "string") return false;
+  if (message.type === "FurimaPageWorkAcquire") {
+    const ok = acquirePageWork("manualCopy");
+    if (ok) {
+      if (manualCopyLockTimer) clearTimeout(manualCopyLockTimer);
+      manualCopyLockTimer = setTimeout(releaseManualCopyLock, 3 * 60 * 1000);
+    }
+    sendResponse({ ok, owner: pageWorkOwner });
+    return false;
+  }
+  if (message.type === "FurimaPageWorkRelease") {
+    releaseManualCopyLock();
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message.type === "FurimaPageWorkCheck") {
+    sendResponse({ busy: !!pageWorkOwner, owner: pageWorkOwner });
+    return false;
+  }
+  return false;
+});
 // 画像取込プロキシの活動量（自動更新の空き判定に使う、v0.12.30）
 let imageFetchInFlight = 0;
 let lastImageFetchAt = 0;
@@ -290,7 +358,19 @@ async function managerFetch(cfg, path, init) {
       ),
     })
   );
-  if (!res.ok) throw new Error("manager HTTP " + res.status);
+  if (!res.ok) {
+    // 呼び出し側が 409 (node-busy / concurrency-limit 等) を他の
+    // エラーと区別できるよう、status とサーバの code を持たせる。
+    let code = null;
+    try {
+      const j = await res.json();
+      code = (j && j.code) || null;
+    } catch (e) { /* JSON でなければ code なし */ }
+    const err = new Error("manager HTTP " + res.status);
+    err.status = res.status;
+    err.code = code;
+    throw err;
+  }
   return res.json();
 }
 
@@ -317,6 +397,9 @@ async function ensureWorkWindowVisible() {
 async function scanMercariSoldTodos(cfg, force) {
   if (!cfg.todoScanEnabled && !force) return { ok: true, skipped: true };
   if (soldScanRunning) return { ok: false, error: "Todo 扫描正在进行中" };
+  // 管理タスク等とページ作業が競合する場合は次回へ回す。売出は
+  // 次回スキャンで再検出される (管理器側も listingId で重複排除)。
+  if (!acquirePageWork("soldScan")) return { ok: true, skipped: true, deferred: true };
   soldScanRunning = true;
   const stopKeepAlive = startKeepAlive();
   await ensureWorkWindowVisible();
@@ -400,6 +483,7 @@ async function scanMercariSoldTodos(cfg, force) {
       } catch (e) {}
     }
     soldScanRunning = false;
+    releasePageWork("soldScan");
     stopKeepAlive();
   }
 }
@@ -410,6 +494,7 @@ async function scanMercariSoldTodos(cfg, force) {
 async function scanYahooSold(cfg, force) {
   if (!cfg.yahooScanEnabled && !force) return { ok: true, skipped: true };
   if (yahooScanRunning) return { ok: false, error: "Yahoo 扫描正在进行中" };
+  if (!acquirePageWork("yahooScan")) return { ok: true, skipped: true, deferred: true };
   yahooScanRunning = true;
   const stopKeepAlive = startKeepAlive();
   await ensureWorkWindowVisible();
@@ -468,6 +553,7 @@ async function scanYahooSold(cfg, force) {
       } catch (e) {}
     }
     yahooScanRunning = false;
+    releasePageWork("yahooScan");
     stopKeepAlive();
   }
 }
@@ -746,6 +832,21 @@ async function executeVerifyTask(cfg, task) {
     }
   } catch (e) {
     console.warn("[FurimaCopy] verify task failed", e);
+    // 結果を回报しないと verify タスクが pending のまま毎分再実行
+    // され続ける。失敗として確定させる (未所有の notOwner とは
+    // 区別する。未所有は他ノードが引き継ぐため pending に戻る)。
+    try {
+      await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ok: false,
+          message: "所有権確認に失敗: " + String((e && e.message) || e),
+        }),
+      });
+    } catch (postErr) {
+      console.warn("[FurimaCopy] verify failure post failed", postErr);
+    }
     await setManagerConfig({
       lastStatus: "所有権確認に失敗: " + String((e && e.message) || e),
     });
@@ -786,9 +887,7 @@ async function executeYahooManagerTask(cfg, task) {
   let workTabId = null;
   let keepWorkTab = false;
   try {
-    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
-      method: "POST",
-    });
+    // claim は pollManagerTasks 側で集中処理済み (v0.1.62)。
     await setManagerConfig({ lastStatus: "実行中: " + (task.title || task.id) });
     if (!task.autoSubmit) {
       throw new Error("自動出品が無効なタスクのため実行しませんでした");
@@ -927,9 +1026,7 @@ async function executeMercariDelistTask(cfg, task) {
   const postResult = delistPostResultFactory(cfg, task);
   let tabId = null;
   try {
-    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
-      method: "POST",
-    });
+    // claim は pollManagerTasks 側で集中処理済み (v0.1.62)。
     await setManagerConfig({ lastStatus: "下架実行中: " + (task.title || task.id) });
     const itemId = (String(task.itemUrl || "").match(/(m\d+)/) || [])[1];
     if (!itemId) throw new Error("タスクの商品 ID を特定できませんでした: " + (task.itemUrl || ""));
@@ -1095,9 +1192,7 @@ async function executeMercariResumeTask(cfg, task) {
   };
   let tabId = null;
   try {
-    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
-      method: "POST",
-    });
+    // claim は pollManagerTasks 側で集中処理済み (v0.1.62)。
     await setManagerConfig({ lastStatus: "再上架実行中: " + (task.title || task.id) });
     const itemId = (String(task.itemUrl || "").match(/(m\d+)/) || [])[1];
     if (!itemId) throw new Error("タスクの商品 ID を特定できませんでした: " + (task.itemUrl || ""));
@@ -1449,9 +1544,7 @@ async function executeYahooDelistTask(cfg, task) {
   const postResult = delistPostResultFactory(cfg, task);
   let tabId = null;
   try {
-    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
-      method: "POST",
-    });
+    // claim は pollManagerTasks 側で集中処理済み (v0.1.62)。
     await setManagerConfig({ lastStatus: "下架実行中: " + (task.title || task.id) });
     const m =
       String(task.itemUrl || "").match(/\/jp\/auction\/([a-zA-Z]?\d+)/) ||
@@ -1693,6 +1786,7 @@ async function maybeAutoUpdateExtension(serverVersion) {
     const own = chrome.runtime.getManifest().version;
     if (compareVersions(serverVersion, own) <= 0) return;
     if (
+      pageWorkOwner ||
       managerRunning ||
       yahooRelistRun ||
       soldScanRunning ||
@@ -1727,64 +1821,211 @@ async function maybeAutoUpdateExtension(serverVersion) {
   }
 }
 
-async function pollManagerTasks(why) {
-  const cfg = await getManagerConfig();
-  if (!cfg.enabled || managerRunning) return;
-  let data;
+// 実行中タスクの永続印 (v0.1.62)。service worker が再起動しても
+// 「自分が実行中だったタスク」を思い出せるように storage に残す。
+const FC_RUNNING_TASK_KEY = "fcRunningTask";
+
+async function setRunningTaskMark(task) {
   try {
-    data = await managerFetch(cfg, "/api/tasks?status=pending");
-    const patch = { lastPollAt: new Date().toISOString() };
-    if (data.node) {
-      patch.nodeId = data.node.id || null;
-      patch.nodeName = data.node.name || null;
-    }
-    await setManagerConfig(patch);
-  } catch (e) {
-    await setManagerConfig({
-      lastStatus: "接続できません（プログラム未起動？）",
+    await chrome.storage.local.set({
+      [FC_RUNNING_TASK_KEY]: {
+        taskId: task.id,
+        type: task.type,
+        platform: task.platform,
+        startedAt: Date.now(),
+      },
     });
-    return;
-  }
-  const task = (data.tasks || []).find(
-    (t) => t.platform === "mercari" || t.platform === "yahoo"
-  );
-  if (!task) {
-    await setManagerConfig({ lastStatus: "待機中（タスクなし） " + (why || "") });
-    await maybeAutoUpdateExtension(data.extVersion);
-    return;
-  }
-  managerRunning = true;
-  await ensureWorkWindowVisible();
-  try {
-    if (task.type === "verify") await executeVerifyTask(cfg, task);
-    else if (task.type === "healthscan") await executeHealthScanTask(cfg, task);
-    else if (task.type === "codescan") await executeCodeScanTask(cfg, task);
-    else if (task.type === "price") await executePriceTask(cfg, task);
-    else if (task.type === "resume") await executeMercariResumeTask(cfg, task);
-    else if (task.type === "delist" && task.platform === "yahoo")
-      await executeYahooDelistTask(cfg, task);
-    else if (task.type === "delist") await executeMercariDelistTask(cfg, task);
-    // 別アカウントへのコピー出品 (copyMode) は Yahoo でも再出品
-    // (システムの再出品) ではなくコピー経路で実行する。再出品は
-    // 元アカウントの終了オークションを操作するので、他アカウント
-    // のブラウザでは所有権なしで必ず失敗する。
-    else if (task.platform === "yahoo" && task.type === "relist" && task.copyMode)
-      await executeManagerTask(cfg, task);
-    else if (task.platform === "yahoo") await executeYahooManagerTask(cfg, task);
-    else await executeManagerTask(cfg, task);
-  } catch (e) {
-    console.warn("[FurimaCopy] manager task failed", e);
-  } finally {
-    managerRunning = false;
-  }
-  await maybeAutoUpdateExtension(data.extVersion);
+  } catch (e) { /* noop */ }
 }
 
-async function executeManagerTask(cfg, task) {
-  const stopKeepAlive = startKeepAlive();
-  const startedAt = Date.now();
-  const base = String(cfg.baseUrl || "").replace(/\/$/, "");
-  const postResult = async (ok, listingUrl, message) => {
+async function clearRunningTaskMark(taskId) {
+  try {
+    const st = await chrome.storage.local.get(FC_RUNNING_TASK_KEY);
+    const mark = st[FC_RUNNING_TASK_KEY];
+    if (mark && mark.taskId === taskId) {
+      await chrome.storage.local.remove(FC_RUNNING_TASK_KEY);
+    }
+  } catch (e) { /* noop */ }
+}
+
+async function postTaskFailure(cfg, task, message) {
+  try {
+    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/result", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ok: false, listingUrl: null, message }),
+    });
+  } catch (e) {
+    console.warn("[FurimaCopy] task failure post failed", e);
+  }
+}
+
+async function dispatchManagerTask(cfg, task) {
+  if (task.type === "verify") await executeVerifyTask(cfg, task);
+  else if (task.type === "healthscan") await executeHealthScanTask(cfg, task);
+  else if (task.type === "codescan") await executeCodeScanTask(cfg, task);
+  else if (task.type === "price") await executePriceTask(cfg, task);
+  else if (task.type === "resume") await executeMercariResumeTask(cfg, task);
+  else if (task.type === "delist" && task.platform === "yahoo")
+    await executeYahooDelistTask(cfg, task);
+  else if (task.type === "delist") await executeMercariDelistTask(cfg, task);
+  // 別アカウントへのコピー出品 (copyMode) は Yahoo でも再出品
+  // (システムの再出品) ではなくコピー経路で実行する。再出品は
+  // 元アカウントの終了オークションを操作するので、他アカウント
+  // のブラウザでは所有権なしで必ず失敗する。
+  else if (task.platform === "yahoo" && task.type === "relist" && task.copyMode)
+    await executeManagerTask(cfg, task);
+  else if (task.platform === "yahoo") await executeYahooManagerTask(cfg, task);
+  else await executeManagerTask(cfg, task);
+}
+
+// service worker 再起動後の接管 (v0.1.62)。管理器側で自分名義の
+// running タスクが残っていたら、新規 claim より先に片付ける:
+// - relist/listing (コピー経路): 提交フローは内容スクリプト側で
+//   続いているため、レポート待ちを再開する。
+// - Yahoo システム再出品: 再出品ページの probe が自己回復する
+//   (済んでいれば成功として拾い、未実施ならそのまま実行する)。
+// - price/delist/resume/scan: 実行文脈は SW 自身にあったため
+//   再開不能。失敗として返し、再実行に回す (いずれも再実行安全)。
+// - ローカルに実行印が無い running (storage 消失等): 状態を
+//   信頼できないため失敗として清場する。
+async function takeoverRunningTask(cfg) {
+  let runningData;
+  try {
+    runningData = await managerFetch(cfg, "/api/tasks?status=running");
+  } catch (e) {
+    return false;
+  }
+  const myId = await getNodeId();
+  const mine = (runningData.tasks || []).filter(
+    (t) => (t.claimedBy || null) === (myId || null)
+  );
+  let mark = null;
+  try {
+    const st = await chrome.storage.local.get(FC_RUNNING_TASK_KEY);
+    mark = st[FC_RUNNING_TASK_KEY] || null;
+  } catch (e) { /* noop */ }
+  if (!mine.length) {
+    if (mark) await clearRunningTaskMark(mark.taskId);
+    return false;
+  }
+  // ページ作業ロックは呼び出し側 pollManagerTasks が保持している。
+  await ensureWorkWindowVisible();
+  try {
+    for (const task of mine) {
+      const isMarked = !!(mark && mark.taskId === task.id);
+      if (!isMarked) {
+        // claim 直後 (マーク書込み直後) の競合で誤殺しないよう、
+        // claim から 60 秒以内の未マークは次回ポーリングへ回す。
+        const claimedMs = Date.parse(task.claimedAt || "");
+        if (claimedMs && Date.now() - claimedMs < 60 * 1000) continue;
+        await postTaskFailure(
+          cfg,
+          task,
+          "拡張の再起動により実行状態を引き継げなかったため失敗にしました。再実行してください。"
+        );
+        continue;
+      }
+      const startedAt =
+        Number(mark.startedAt) || Date.parse(task.claimedAt || "") || Date.now();
+      if (task.type === "relist" || task.type === "listing") {
+        if (task.platform === "yahoo" && task.type === "relist" && !task.copyMode) {
+          await executeYahooManagerTask(cfg, task);
+        } else {
+          await resumeManagerTaskOutcome(cfg, task, startedAt);
+        }
+      } else {
+        await postTaskFailure(
+          cfg,
+          task,
+          "拡張の再起動により中断しました。再実行してください。"
+        );
+      }
+      await clearRunningTaskMark(task.id);
+    }
+  } catch (e) {
+    console.warn("[FurimaCopy] takeover failed", e);
+  }
+  return true;
+}
+
+async function pollManagerTasks(why) {
+  // ページ作業ロックを await より前に同期的に取る。同ノードで
+  // タスクが 2 件並走したり、タスク実行中にスキャンがページを
+  // 開いたりしないための要。ロックはタスクが成功/失敗で終わる
+  // まで解放されない。取れなければ (スキャン中等) 今輪は休む。
+  if (!acquirePageWork("manager")) return;
+  managerRunning = true;
+  let extVersion = null;
+  try {
+    const cfg = await getManagerConfig();
+    if (!cfg.enabled) return;
+    // 再起動後に残った自分の running タスクを先に片付ける。
+    await takeoverRunningTask(cfg);
+    let data;
+    try {
+      data = await managerFetch(cfg, "/api/tasks?status=pending");
+      const patch = { lastPollAt: new Date().toISOString() };
+      if (data.node) {
+        patch.nodeId = data.node.id || null;
+        patch.nodeName = data.node.name || null;
+      }
+      await setManagerConfig(patch);
+    } catch (e) {
+      await setManagerConfig({
+        lastStatus: "接続できません（プログラム未起動？）",
+      });
+      return;
+    }
+    extVersion = data.extVersion || null;
+    const task = (data.tasks || []).find(
+      (t) => t.platform === "mercari" || t.platform === "yahoo"
+    );
+    if (!task) {
+      await setManagerConfig({ lastStatus: "待機中（タスクなし） " + (why || "") });
+      return;
+    }
+    // claim はここで集中処理する (v0.1.62)。各 execute* 内で claim
+    // すると、409 (ノード忙碌/同時実行上限) が例外経路で「失敗」と
+    // して回报され、実行前のタスクを誤殺する。409 は静かに次回へ。
+    // 実行中マークは claim の前に書く: claim 後に書くと、その隙に
+    // SW が再起動した場合「running なのにマークなし」となり、
+    // 接管が実行中タスクを誤って失敗にしかねない。claim 失敗時は
+    // マークを取り消す。
+    if (task.type !== "verify") {
+      await setRunningTaskMark(task);
+      try {
+        await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
+          method: "POST",
+        });
+      } catch (e) {
+        await clearRunningTaskMark(task.id);
+        if (e && e.status === 409) {
+          await setManagerConfig({ lastStatus: "待機中（他タスク実行中） " + (why || "") });
+          return;
+        }
+        console.warn("[FurimaCopy] claim failed", e);
+        return;
+      }
+    }
+    await ensureWorkWindowVisible();
+    try {
+      await dispatchManagerTask(cfg, task);
+    } catch (e) {
+      console.warn("[FurimaCopy] manager task failed", e);
+    } finally {
+      if (task.type !== "verify") await clearRunningTaskMark(task.id);
+    }
+  } finally {
+    managerRunning = false;
+    releasePageWork("manager");
+  }
+  // 自動更新の判定はロック解放後に行う (実行中は読み直さない)。
+  if (extVersion) await maybeAutoUpdateExtension(extVersion);
+}
+
+function makeManagerTaskPostResult(cfg, task) {
+  return async (ok, listingUrl, message, actualPrice) => {
     try {
       await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/result", {
         method: "POST",
@@ -1793,6 +2034,14 @@ async function executeManagerTask(cfg, task) {
           ok: !!ok,
           listingUrl: listingUrl || null,
           message: message || null,
+          // 検証済み実価格 (v0.1.62)。Mercari のみ送る (Yahoo は
+          // 開始価格/即決価格の意味が未定のため本輪では送らない)。
+          actualPrice:
+            actualPrice != null &&
+            Number.isFinite(Number(actualPrice)) &&
+            Number(actualPrice) > 0
+              ? Math.round(Number(actualPrice))
+              : null,
         }),
       });
     } catch (e) {
@@ -1803,12 +2052,125 @@ async function executeManagerTask(cfg, task) {
         (ok ? "完了: " : "失敗: ") + (message || task.title || task.id),
     });
   };
+}
+
+// 入力レポート →（autoSubmit 時）送信レポートを待ち、判定して回报
+// する。通常実行と service worker 再起動後の接管で共用する。
+// レポートは taskId 一致のものだけを本タスクの結果として受ける
+// (Yahoo も v0.1.62 から taskId 必須。手動入力のレポートは
+// taskId を持たないため混ざらない)。
+async function awaitManagerTaskOutcome(cfg, task, startedAt, postResult, actualPriceHint) {
+  const windowMs = (task.platform === "yahoo" ? 8 : 4) * 60 * 1000;
+  const deadline = startedAt + windowMs;
+  let fillReport = null;
+  let submitReport = null;
+  while (true) {
+    const st = await chrome.storage.local.get([
+      "lastFillReport",
+      "lastSubmitReport",
+    ]);
+    if (
+      st.lastFillReport &&
+      st.lastFillReport.at > startedAt &&
+      st.lastFillReport.taskId === task.id
+    ) {
+      fillReport = st.lastFillReport;
+    }
+    if (
+      st.lastSubmitReport &&
+      st.lastSubmitReport.at > startedAt &&
+      st.lastSubmitReport.taskId === task.id
+    ) {
+      submitReport = st.lastSubmitReport;
+      break;
+    }
+    if (fillReport && !task.autoSubmit) break;
+    if (Date.now() >= deadline) break;
+    await remoteSleep(2000);
+  }
+
+  const manualSummary = fillReport
+    ? (fillReport.lines || [])
+        .filter((l) => l.status !== "ok" && !(l.label || "").includes("送信前確認"))
+        .map((l) => l.label + (l.note ? ": " + l.note : ""))
+        .join(" / ")
+    : "";
+
+  if (task.autoSubmit) {
+    if (!submitReport) {
+      await postResult(false, null, "出品結果を確認できませんでした（タイムアウト）");
+      return { ok: false };
+    }
+    await postResult(
+      !!submitReport.ok,
+      submitReport.listingUrl || null,
+      [
+        submitReport.message || (submitReport.ok ? "出品しました" : "出品失敗"),
+        manualSummary ? "要確認: " + manualSummary : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      submitReport.ok ? actualPriceHint : null
+    );
+    return { ok: !!submitReport.ok };
+  }
+  if (!fillReport) {
+    await postResult(false, null, "入力結果を確認できませんでした（タイムアウト）");
+    return { ok: false };
+  }
+  await postResult(
+    true,
+    null,
+    "入力完了（自動出品 OFF）" + (manualSummary ? " 手動項目: " + manualSummary : ""),
+    actualPriceHint
+  );
+  return { ok: true };
+}
+
+// 再起動接管: コピー経路タスクの結果待ちを再開する。
+async function resumeManagerTaskOutcome(cfg, task, startedAt) {
+  const stopKeepAlive = startKeepAlive();
   try {
-    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
-      method: "POST",
+    const postResult = makeManagerTaskPostResult(cfg, task);
+    let actualPriceHint = null;
+    if (task.platform === "mercari") {
+      if (task.type === "listing" && task.price != null && Number(task.price) > 0) {
+        actualPriceHint = Math.round(Number(task.price));
+      } else {
+        try {
+          const st = await chrome.storage.local.get("copyData");
+          const cd = st.copyData;
+          if (
+            cd &&
+            cd.managerTask &&
+            cd.managerTask.id === task.id &&
+            cd.price != null &&
+            Number(cd.price) > 0
+          ) {
+            actualPriceHint = Math.round(Number(cd.price));
+          }
+        } catch (e) { /* noop */ }
+      }
+    }
+    await setManagerConfig({
+      lastStatus: "実行中（再開）: " + (task.title || task.id),
     });
+    await awaitManagerTaskOutcome(cfg, task, startedAt, postResult, actualPriceHint);
+  } finally {
+    stopKeepAlive();
+  }
+}
+
+async function executeManagerTask(cfg, task) {
+  const stopKeepAlive = startKeepAlive();
+  const startedAt = Date.now();
+  const base = String(cfg.baseUrl || "").replace(/\/$/, "");
+  const postResult = makeManagerTaskPostResult(cfg, task);
+  try {
+    // claim は pollManagerTasks 側で集中処理済み (v0.1.62)。
 
     let expectedSourceItemId = null;
+    let copiedPrice = null;
     if (task.type === "relist") {
       // ---- 再出品タスク: 参照商品ページを開き、通常のコピーで staging ----
       // タイトル・説明・価格・画像はすべて参照商品からコピーする
@@ -1867,6 +2229,12 @@ async function executeManagerTask(cfg, task) {
             ((copyRes && copyRes.error) || "不明なエラー")
         );
       }
+      // コピー元商品ページの実価格。Mercari の成功時に actualPrice
+      // として管理器へ返し、記録価格を実価格で上書きさせる。
+      copiedPrice =
+        copyRes.summary && copyRes.summary.price != null
+          ? Number(copyRes.summary.price)
+          : null;
       const expectedSourceId = String(task.itemUrl || "").match(idRe) || [];
       expectedSourceItemId = expectedSourceId[1] || null;
       let copiedSourceId = null;
@@ -1976,7 +2344,13 @@ async function executeManagerTask(cfg, task) {
       productNo: task.product_no || null,
       sourceItemId: expectedSourceItemId,
     };
-    if (task.platform !== "mercari") {
+    // Mercari/Yahoo ともタブ宛メッセージで直接指示する (v0.1.62)。
+    // 旧来の Yahoo 向け storage 放送 (autoFillRequest) は、残留した
+    // 出品ページが他タスクの要求を横取りする競合面があったため廃止。
+    // 手動コピーの autoFillRequest (managerTaskId なし) は従来通り
+    // lib/fill.js の watcher が処理する。
+    const directDispatch = task.platform === "mercari" || task.platform === "yahoo";
+    if (!directDispatch) {
       await chrome.storage.local.set({
         autoFillRequest: {
           target: task.platform,
@@ -1995,9 +2369,10 @@ async function executeManagerTask(cfg, task) {
     } catch (e) {
       /* noop */
     }
-    if (task.platform === "mercari") {
+    if (directDispatch) {
+      const platformLabel = task.platform === "yahoo" ? "Yahoo" : "Mercari";
       const loaded = await waitForTabComplete(tab.id, 45000);
-      if (!loaded) throw new Error("Mercari 出品ページの読み込みがタイムアウトしました");
+      if (!loaded) throw new Error(platformLabel + " 出品ページの読み込みがタイムアウトしました");
       const fillRes = await sendToTabWithRetry(
         tab.id,
         { type: "FurimaManagerAutoFill", request: managerFillRequest },
@@ -2006,7 +2381,7 @@ async function executeManagerTask(cfg, task) {
       );
       if (!fillRes || !fillRes.ok) {
         throw new Error(
-          "Mercari 出品ページの自動入力を開始できませんでした: " +
+          platformLabel + " 出品ページの自動入力を開始できませんでした: " +
             ((fillRes && fillRes.error) || "不明なエラー")
         );
       }
@@ -2014,75 +2389,44 @@ async function executeManagerTask(cfg, task) {
 
     // ---- 結果待ち: 入力レポート →（autoSubmit 時）送信レポート ----
     // Yahoo のコピー出品はカテゴリ往復 + 送信確認で時間がかかる。
-    const deadline = Date.now() + (task.platform === "yahoo" ? 8 : 4) * 60 * 1000;
-    let fillReport = null;
-    let submitReport = null;
-    while (Date.now() < deadline) {
-      await remoteSleep(2000);
-      const st = await chrome.storage.local.get([
-        "lastFillReport",
-        "lastSubmitReport",
-      ]);
-      if (
-        st.lastFillReport &&
-        st.lastFillReport.at > startedAt &&
-        (task.platform !== "mercari" || st.lastFillReport.taskId === task.id)
-      ) {
-        fillReport = st.lastFillReport;
-      }
-      if (
-        st.lastSubmitReport &&
-        st.lastSubmitReport.at > startedAt &&
-        st.lastSubmitReport.taskId === task.id
-      ) {
-        submitReport = st.lastSubmitReport;
-        break;
-      }
-      if (fillReport && !task.autoSubmit) break;
-    }
-
-    const manualSummary = fillReport
-      ? (fillReport.lines || [])
-          .filter((l) => l.status !== "ok" && !(l.label || "").includes("送信前確認"))
-          .map((l) => l.label + (l.note ? ": " + l.note : ""))
-          .join(" / ")
-      : "";
-
-    if (task.autoSubmit) {
-      if (!submitReport) {
-        await postResult(false, null, "出品結果を確認できませんでした（タイムアウト）");
-        return;
-      }
-      await postResult(
-        !!submitReport.ok,
-        submitReport.listingUrl || null,
-        [
-          submitReport.message || (submitReport.ok ? "出品しました" : "出品失敗"),
-          manualSummary ? "要確認: " + manualSummary : "",
-        ]
-          .filter(Boolean)
-          .join(" ")
-      );
-      return;
-    }
-    if (!fillReport) {
-      await postResult(false, null, "入力結果を確認できませんでした（タイムアウト）");
-      return;
-    }
-    await postResult(
-      true,
-      null,
-      "入力完了（自動出品 OFF）" + (manualSummary ? " 手動項目: " + manualSummary : "")
+    const actualPriceHint =
+      task.platform === "mercari"
+        ? task.type === "relist"
+          ? copiedPrice != null && Number.isFinite(copiedPrice) && copiedPrice > 0
+            ? Math.round(copiedPrice)
+            : null
+          : task.price != null && Number(task.price) > 0
+            ? Math.round(Number(task.price))
+            : null
+        : null;
+    const outcome = await awaitManagerTaskOutcome(
+      cfg,
+      task,
+      startedAt,
+      postResult,
+      actualPriceHint
     );
+    // 自動出品まで成功したタブは閉じる (残留ページが次タスクの
+    // 邪魔をしないため)。失敗時と入力止まり (autoSubmit OFF) は
+    // 人が確認・送信できるようページを残す。
+    if (outcome.ok && task.autoSubmit) {
+      try {
+        await chrome.tabs.remove(tab.id);
+      } catch (e) { /* noop */ }
+    }
   } catch (e) {
     await postResult(false, null, String((e && e.message) || e));
   } finally {
     stopKeepAlive();
-    // 消費されなかった autoFillRequest を残さない (後から手動で開いた
-    // 出品ページで誤発火させないため)。タスクのタブはロード時に
-    // 先に消費しているので、ここで消しても競合しない。
+    // 自タスク宛の未消費 autoFillRequest だけを消す (後から手動で
+    // 開いた出品ページで誤発火させないため)。手動コピーの要求
+    // (managerTaskId なし) は消さない。
     try {
-      await chrome.storage.local.remove("autoFillRequest");
+      const st = await chrome.storage.local.get("autoFillRequest");
+      const r = st.autoFillRequest;
+      if (r && r.managerTaskId === task.id) {
+        await chrome.storage.local.remove("autoFillRequest");
+      }
     } catch (e) {
       /* noop */
     }
@@ -3061,9 +3405,7 @@ async function executeHealthScanTask(cfg, task) {
     }
   };
   try {
-    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
-      method: "POST",
-    });
+    // claim は pollManagerTasks 側で集中処理済み (v0.1.62)。
     await setManagerConfig({
       lastStatus: "绑定体检スキャン中: " + (task.platform || ""),
     });
@@ -3156,9 +3498,7 @@ async function executeCodeScanTask(cfg, task) {
     }
   };
   try {
-    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
-      method: "POST",
-    });
+    // claim は pollManagerTasks 側で集中処理済み (v0.1.62)。
     const items = Array.isArray(task.items) ? task.items.slice(0, 50) : [];
     await setManagerConfig({ lastStatus: "扫描编号中: " + items.length + " 件" });
     const tab = await chrome.tabs.create({ url: "about:blank", active: false });
@@ -3487,21 +3827,29 @@ async function readDescriptionTexts(tabId) {
 async function executePriceTask(cfg, task) {
   const stopKeepAlive = startKeepAlive();
   let tabId = null;
-  const postResult = async (ok, message) => {
+  const postResult = async (ok, message, actualPrice) => {
     try {
       await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/result", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ok: !!ok, message: message || null }),
+        body: JSON.stringify({
+          ok: !!ok,
+          message: message || null,
+          // 検証済み実価格 (Mercari のみ。Yahoo は本輪では送らない)。
+          actualPrice:
+            actualPrice != null &&
+            Number.isFinite(Number(actualPrice)) &&
+            Number(actualPrice) > 0
+              ? Math.round(Number(actualPrice))
+              : null,
+        }),
       });
     } catch (e) {
       console.warn("[FurimaCopy] price result post failed", e);
     }
   };
   try {
-    await managerFetch(cfg, "/api/tasks/" + encodeURIComponent(task.id) + "/claim", {
-      method: "POST",
-    });
+    // claim は pollManagerTasks 側で集中処理済み (v0.1.62)。
     const price = Number(task.newPrice);
     if (!Number.isFinite(price) || price <= 0) throw new Error("改价任务没有有效的新价格");
     await setManagerConfig({ lastStatus: "改价中: ¥" + price + " " + (task.itemUrl || "") });
@@ -3509,8 +3857,13 @@ async function executePriceTask(cfg, task) {
       tabId = await runYahooPriceChange(cfg, task, price, postResult);
       if (tabId === -1) return; // 结果已在内部回报 (入札あり等)
     } else {
-      tabId = await runMercariPriceChange(task, price);
-      await postResult(true, "价格已改成 ¥" + price.toLocaleString("ja-JP"));
+      const res = await runMercariPriceChange(task, price);
+      tabId = res.tabId;
+      await postResult(
+        true,
+        "价格已改成 ¥" + price.toLocaleString("ja-JP"),
+        res.actualPrice
+      );
     }
     await setManagerConfig({ lastStatus: "改价完了: ¥" + price });
   } catch (e) {
@@ -3526,6 +3879,17 @@ async function executePriceTask(cfg, task) {
   }
 }
 
+// Mercari 改价 (v0.1.62 で轮询化)。編集ページは SPA で価格欄の
+// 描画が遅れることがあるため、固定待ち+単次查找をやめ、
+// - 価格欄: 最大 20 秒轮询 (複数選択子、可见・有効なもの)
+// - 同价短路: 現在値が目標と一致したら提交せず検証へ直行
+//   (同价重跑で假报错を残さない)
+// - 「変更する」: 最大 10 秒轮询して有効化を待つ
+// - 提交後検証: 商品ページ実価格が目標に一致するまで最大 20 秒
+//   轮询 (旧価格を読んでも即死させない)。読み取り順は表示価格
+//   → meta → __NEXT_DATA__ (2026-12-18 に Mercari が撤去済み、
+//   復活時の保険として最後に残す)
+// - 失敗時はページ診断 (入力欄一覧・ボタン文案・URL) を报错に載せる
 async function runMercariPriceChange(task, price) {
   const m = String(task.itemUrl || "").match(/\/item\/(m\d+)/);
   const itemId = m && m[1];
@@ -3539,14 +3903,133 @@ async function runMercariPriceChange(task, price) {
     await chrome.tabs.update(tabId, { autoDiscardable: false });
   } catch (e) {}
   await waitForTabComplete(tabId, 45000);
-  await remoteSleep(2500);
-  const setRes = await chrome.scripting
-    .executeScript({
-      target: { tabId },
-      args: [price],
-      func: (newPrice) => {
-        const input = document.querySelector('input[name="price"]');
-        if (!input) return { found: false };
+
+  const exec = async (func, args) =>
+    await chrome.scripting
+      .executeScript({ target: { tabId }, func, args: args || [] })
+      .then((r) => (r[0] ? r[0].result : null))
+      .catch(() => null);
+
+  const probePriceInput = () =>
+    exec(() => {
+      const visible = (el) => {
+        const s = getComputedStyle(el);
+        return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+      };
+      const usable = (el) => el && visible(el) && !el.disabled && !el.readOnly;
+      const byPrimary = document.querySelector('input[name="price"]');
+      let input = usable(byPrimary) ? byPrimary : null;
+      let via = input ? "name=price" : null;
+      if (!input) {
+        const inputs = Array.from(document.querySelectorAll("input")).filter(usable);
+        input =
+          inputs.find((i) => (i.placeholder || "").includes("価格")) ||
+          inputs.find((i) => /price/i.test(i.name || "") || /price/i.test(i.id || "")) ||
+          inputs.find((i) => {
+            if ((i.getAttribute("inputmode") || "") !== "numeric") return false;
+            let node = i;
+            for (let d = 0; d < 5 && node; d++) {
+              node = node.parentElement;
+              if (node && (node.innerText || "").includes("販売価格")) return true;
+            }
+            return false;
+          }) ||
+          null;
+        if (input) via = "fallback";
+      }
+      const diag = {
+        url: location.href,
+        title: document.title,
+        inputs: Array.from(document.querySelectorAll("input"))
+          .slice(0, 30)
+          .map((i) => ({
+            name: i.name || "",
+            id: i.id || "",
+            type: i.type || "",
+            ph: i.placeholder || "",
+            im: i.getAttribute("inputmode") || "",
+            vis: visible(i),
+            dis: !!i.disabled,
+            ro: !!i.readOnly,
+            val: String(i.value || "").slice(0, 20),
+          })),
+        buttons: Array.from(document.querySelectorAll("button"))
+          .filter(visible)
+          .map((b) => String(b.innerText || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 20),
+      };
+      return {
+        found: !!input,
+        via,
+        value: input ? String(input.value || "") : null,
+        diag,
+      };
+    });
+
+  const digits = (v) => Number(String(v == null ? "" : v).replace(/[^\d]/g, ""));
+  const diagText = (d, waitedSec) => {
+    if (!d) return " (診断取得失敗)";
+    const ins = (d.inputs || [])
+      .map(
+        (i) =>
+          "name=" + i.name + "/id=" + i.id + "/type=" + i.type + "/ph=" + i.ph +
+          "/im=" + i.im + "/vis=" + (i.vis ? 1 : 0) + "/dis=" + (i.dis ? 1 : 0) +
+          "/ro=" + (i.ro ? 1 : 0) + "/val=" + i.val
+      )
+      .join("; ");
+    return (
+      " [診断 " + waitedSec + "s url=" + d.url + " title=" + d.title +
+      " inputs: " + ins + " buttons: " + (d.buttons || []).join(" / ") + "]"
+    );
+  };
+
+  // 価格欄の出現待ち (最大 20 秒)。
+  let probe = null;
+  const probeStart = Date.now();
+  while (Date.now() - probeStart < 20000) {
+    probe = await probePriceInput();
+    if (probe && probe.found) break;
+    await remoteSleep(500);
+  }
+  if (!probe || !probe.found) {
+    throw new Error(
+      "編集ページで価格欄が見つかりませんでした" +
+        diagText(probe && probe.diag, Math.round((Date.now() - probeStart) / 1000))
+    );
+  }
+
+  const currentPrice = digits(probe.value);
+  if (currentPrice !== price) {
+    // 価格を設定し、読み戻しで確認する (最大 3 回試行)。
+    let setOk = false;
+    let lastValue = probe.value;
+    for (let attempt = 0; attempt < 3 && !setOk; attempt++) {
+      const setRes = await exec((newPrice) => {
+        const visible = (el) => {
+          const s = getComputedStyle(el);
+          return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+        };
+        const usable = (el) => el && visible(el) && !el.disabled && !el.readOnly;
+        const byPrimary = document.querySelector('input[name="price"]');
+        let input = usable(byPrimary) ? byPrimary : null;
+        if (!input) {
+          const inputs = Array.from(document.querySelectorAll("input")).filter(usable);
+          input =
+            inputs.find((i) => (i.placeholder || "").includes("価格")) ||
+            inputs.find((i) => /price/i.test(i.name || "") || /price/i.test(i.id || "")) ||
+            inputs.find((i) => {
+              if ((i.getAttribute("inputmode") || "") !== "numeric") return false;
+              let node = i;
+              for (let d = 0; d < 5 && node; d++) {
+                node = node.parentElement;
+                if (node && (node.innerText || "").includes("販売価格")) return true;
+              }
+              return false;
+            }) ||
+            null;
+        }
+        if (!input) return { found: false, value: null };
         const setter = Object.getOwnPropertyDescriptor(
           window.HTMLInputElement.prototype,
           "value"
@@ -3556,93 +4039,103 @@ async function runMercariPriceChange(task, price) {
         input.dispatchEvent(new Event("change", { bubbles: true }));
         input.dispatchEvent(new Event("blur", { bubbles: true }));
         return { found: true, value: input.value };
-      },
-    })
-    .then((r) => r[0] && r[0].result)
-    .catch(() => null);
-  if (!setRes || !setRes.found) throw new Error("編集ページで価格欄が見つかりませんでした");
-  if (Number(String(setRes.value).replace(/[^\d]/g, "")) !== price) {
-    throw new Error("価格欄への入力を確認できませんでした: " + setRes.value);
-  }
-  const clicked = await chrome.scripting
-    .executeScript({
-      target: { tabId },
-      func: () => {
+      }, [price]);
+      if (setRes && setRes.found) {
+        lastValue = setRes.value;
+        if (digits(setRes.value) === price) setOk = true;
+      }
+      if (!setOk) await remoteSleep(800);
+    }
+    if (!setOk) {
+      throw new Error("価格欄への入力を確認できませんでした: " + lastValue);
+    }
+
+    // 「変更する」の有効化待ち (最大 10 秒)。
+    let clicked = false;
+    const clickStart = Date.now();
+    while (Date.now() - clickStart < 10000) {
+      clicked = !!(await exec(() => {
         const visible = (el) => {
           const s = getComputedStyle(el);
           return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
         };
         const btns = Array.from(document.querySelectorAll("button")).filter(visible);
-        const hit = btns.find((b) => String(b.innerText || "").replace(/\s+/g, " ").trim() === "変更する");
+        const hit = btns.find(
+          (b) => String(b.innerText || "").replace(/\s+/g, " ").trim() === "変更する"
+        );
         if (!hit || hit.disabled) return false;
         hit.click();
         return true;
-      },
-    })
-    .then((r) => !!(r[0] && r[0].result))
-    .catch(() => false);
-  if (!clicked) throw new Error("「変更する」ボタンが見つかりませんでした");
-  await waitForTabComplete(tabId, 45000).catch(() => {});
-  await remoteSleep(2500);
-  // 検証: 商品ページの現在価格が新価格と一致すること。読み取りは
-  // readers/mercari.js と同じ経路 (__NEXT_DATA__ の item オブジェクト、
-  // 保険に [data-testid="price"] の表示価格)。JSON-LD には価格が
-  // 載らないため、初版の JSON-LD 検証は実機で null になった
-  // (価格自体は変わっていたのにタスクが失敗扱いになった)。
+      }));
+      if (clicked) break;
+      await remoteSleep(500);
+    }
+    if (!clicked) {
+      const d = await probePriceInput();
+      throw new Error(
+        "「変更する」ボタンが見つかりませんでした" +
+          diagText(d && d.diag, Math.round((Date.now() - clickStart) / 1000))
+      );
+    }
+    await waitForTabComplete(tabId, 45000).catch(() => {});
+    await remoteSleep(1500);
+  }
+
+  // 検証: 商品ページの現在価格が新価格と一致するまで轮询する。
   await chrome.tabs.update(tabId, { url: "https://jp.mercari.com/item/" + itemId, active: true });
   await waitForTabComplete(tabId, 45000);
-  await remoteSleep(2000);
-  const readActual = async () =>
-    await chrome.scripting
-      .executeScript({
-        target: { tabId },
-        args: [itemId],
-        func: (wantId) => {
-          try {
-            const el = document.getElementById("__NEXT_DATA__");
-            if (el && el.textContent) {
-              const json = JSON.parse(el.textContent);
-              const cands = [];
-              let nodes = 0;
-              const walk = (node, depth) => {
-                if (!node || typeof node !== "object" || depth > 12 || nodes > 6000) return;
-                nodes += 1;
-                if (!Array.isArray(node)) {
-                  if (
-                    typeof node.price === "number" && node.price > 0 &&
-                    typeof node.name === "string" && node.id != null
-                  ) {
-                    cands.push({ id: String(node.id), price: node.price });
-                  }
-                }
-                for (const k of Object.keys(node)) walk(node[k], depth + 1);
-              };
-              walk(json, 0);
-              const mine = cands.find((c) => c.id === wantId);
-              if (mine) return mine.price;
-              if (cands.length === 1) return cands[0].price;
-              if (cands.length > 1) return null;
+  const readActual = () =>
+    exec((wantId) => {
+      const priceEl = document.querySelector('[data-testid="price"]');
+      if (priceEl) {
+        const n = Number(String(priceEl.textContent || "").replace(/[^\d]/g, ""));
+        if (Number.isFinite(n) && n > 0) return n;
+      }
+      const meta =
+        document.querySelector('meta[property="product:price:amount"]') ||
+        document.querySelector('meta[property="og:price:amount"]');
+      if (meta) {
+        const n = Number(String(meta.getAttribute("content") || "").replace(/[^\d]/g, ""));
+        if (Number.isFinite(n) && n > 0) return n;
+      }
+      try {
+        const el = document.getElementById("__NEXT_DATA__");
+        if (el && el.textContent) {
+          const json = JSON.parse(el.textContent);
+          const cands = [];
+          let nodes = 0;
+          const walk = (node, depth) => {
+            if (!node || typeof node !== "object" || depth > 12 || nodes > 6000) return;
+            nodes += 1;
+            if (!Array.isArray(node)) {
+              if (
+                typeof node.price === "number" && node.price > 0 &&
+                typeof node.name === "string" && node.id != null
+              ) {
+                cands.push({ id: String(node.id), price: node.price });
+              }
             }
-          } catch (e) {}
-          const priceEl = document.querySelector('[data-testid="price"]');
-          if (priceEl) {
-            const n = Number(String(priceEl.textContent || "").replace(/[^\d]/g, ""));
-            if (Number.isFinite(n) && n > 0) return n;
-          }
-          return null;
-        },
-      })
-      .then((r) => (r[0] ? r[0].result : null))
-      .catch(() => null);
-  let actual = await readActual();
-  for (let i = 0; i < 4 && actual == null; i++) {
-    await remoteSleep(2000);
+            for (const k of Object.keys(node)) walk(node[k], depth + 1);
+          };
+          walk(json, 0);
+          const mine = cands.find((c) => c.id === wantId);
+          if (mine) return mine.price;
+          if (cands.length === 1) return cands[0].price;
+        }
+      } catch (e) {}
+      return null;
+    }, [itemId]);
+  let actual = null;
+  const verifyStart = Date.now();
+  while (Date.now() - verifyStart < 20000) {
     actual = await readActual();
+    if (actual === price) break;
+    await remoteSleep(2000);
   }
   if (actual !== price) {
     throw new Error("改价後の価格を確認できませんでした (商品ページ: " + actual + ")");
   }
-  return tabId;
+  return { tabId, actualPrice: price };
 }
 
 async function runYahooPriceChange(cfg, task, price, postResult) {
@@ -4332,6 +4825,7 @@ async function runYahooRelist(tabId, requestedIds, run) {
       }
     }
     if (yahooRelistRun === run) yahooRelistRun = null;
+    releasePageWork("yahooRelist");
     stopKeepAlive();
   }
 }
@@ -4347,9 +4841,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, error: "Yahoo! オークションのタブから実行してください" });
       return false;
     }
+    // タスク/スキャン実行中はページスキャンをしない (v0.1.62)。
+    // プレビュー中もロックを取り、途中でタスクが割り込まない。
+    if (!acquirePageWork("yahooRelist")) {
+      sendResponse({ ok: false, error: "管理タスクまたはスキャンが実行中です。完了後に実行してください" });
+      return false;
+    }
     scanYahooClosedTab(tabId)
       .then((items) => sendResponse({ ok: true, items }))
-      .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+      .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }))
+      .finally(() => releasePageWork("yahooRelist"));
     return true;
   }
 
@@ -4367,6 +4868,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, error: "Yahoo! オークションの対象ページから実行してください" });
       return false;
     }
+    // 管理タスク/スキャンと同時にページ作業をしない (v0.1.62)。
+    // ロックは同期的に取り、run の終了で解放する。
+    if (!acquirePageWork("yahooRelist")) {
+      sendResponse({ ok: false, error: "管理タスクまたはスキャンが実行中です。完了後に実行してください" });
+      return false;
+    }
     const run = { stopRequested: false };
     yahooRelistRun = run;
     runYahooRelist(tabId, msg.ids, run).catch(async (e) => {
@@ -4378,6 +4885,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         message: String((e && e.message) || e),
       });
       if (yahooRelistRun === run) yahooRelistRun = null;
+      releasePageWork("yahooRelist");
     });
     sendResponse({ ok: true });
     return false;

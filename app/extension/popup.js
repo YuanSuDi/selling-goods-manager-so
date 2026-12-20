@@ -186,6 +186,35 @@
         "保存失败：Yahoo 扫描间隔必须是 1 到 " + yahooMax + (yahooUnit === "hours" ? " 小时" : " 分钟");
       return;
     }
+    // LAN 接続 (v0.1.62): 127.0.0.1 以外の接続先は optional host
+    // permission を保存時に申請する。拒否されたら保存しない
+    // (権限なしでは background の fetch が届かないため)。
+    const baseUrlText = mgrEls.baseUrl.value.trim();
+    let baseUrlObj = null;
+    try {
+      baseUrlObj = new URL(baseUrlText || "http://127.0.0.1:17342");
+    } catch (e) {
+      mgrEls.status.textContent = "保存失败：连接地址格式不正确";
+      return;
+    }
+    if (baseUrlObj.protocol !== "http:" && baseUrlObj.protocol !== "https:") {
+      mgrEls.status.textContent = "保存失败：连接地址必须是 http 或 https";
+      return;
+    }
+    if (baseUrlObj.hostname !== "127.0.0.1") {
+      const originPattern = baseUrlObj.protocol + "//" + baseUrlObj.hostname + "/*";
+      let granted = false;
+      try {
+        granted = await chrome.permissions.request({ origins: [originPattern] });
+      } catch (e) {
+        granted = false;
+      }
+      if (!granted) {
+        mgrEls.status.textContent =
+          "保存失败：未授予访问 " + baseUrlObj.origin + " 的权限，LAN 连接无法使用";
+        return;
+      }
+    }
     mgrEls.status.textContent = "正在保存设置…";
     try {
       const result = await chrome.runtime.sendMessage({

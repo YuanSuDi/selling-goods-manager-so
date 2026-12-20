@@ -1910,10 +1910,12 @@
   }
 
   // ---- 管理プログラムの自動出品タスク (別アカウントへのコピー出品) ----
-  // background が autoFillRequest (target=yahoo) を置いてこのページを
-  // 開いた場合だけ発火する。通常の手動コピー&入力では絶対に送信しない。
-  // 結果は storage の lastSubmitReport に残し、background が拾って
-  // 管理プログラムへ返す (Mercari 版と同じ契約)。
+  // background がこのタブ宛に FurimaManagerAutoFill メッセージを
+  // 送った場合だけ発火する (v0.1.62。旧来の storage 放送は残留
+  // ページが他タスクの要求を横取りする競合面があったため廃止)。
+  // 通常の手動コピー&入力では絶対に送信しない。結果は storage の
+  // lastSubmitReport に残し、background が拾って管理プログラムへ
+  // 返す (Mercari 版と同じ契約)。
   const YAHOO_TASK_FLOW_KEY = "yahooTaskFlow";
 
   async function writeYahooSubmitReport(req, patch) {
@@ -2168,29 +2170,25 @@
   // ボタンはトップフレームだけに置く（子フレームでは message 連携のみ）。
   if (window === window.top) {
     FF.mountFillButton(handleFill, null, "yahoo");
-    // 管理タスクの自動開始: autoFillRequest (target=yahoo) が新しく
-    // 置かれていたら、コピーデータの管理タスク印と照合してから
-    // 自動入力 → (カテゴリ往復を挟む場合は戻り側で) 送信へ進む。
-    (async () => {
-      let req = null;
-      try {
-        const st = await chrome.storage.local.get("autoFillRequest");
-        const r = st.autoFillRequest;
-        // managerTaskId があるものだけが管理タスク用。手動コピーの
-        // 要求 (managerTaskId なし) をここで消費すると、lib/fill.js の
-        // 自動入力が走らなくなり「何も入力されない」事故になる
-        // (2026-12-03 実害: 手動コピーでタスク不一致の警告だけ出た)。
-        if (
-          r && r.target === "yahoo" && r.status === "ready" && r.managerTaskId &&
-          Date.now() - (r.at || 0) < 10 * 60 * 1000
-        ) {
-          req = r;
-        }
-      } catch (e) { /* noop */ }
-      if (!req) return;
-      try { await chrome.storage.local.remove("autoFillRequest"); } catch (e) { /* noop */ }
+    // 管理タスクの自動開始 (v0.1.62): background がこのタブ宛に
+    // FurimaManagerAutoFill を送ったら、コピーデータの管理タスク印
+    // と照合してから自動入力 → (カテゴリ往復を挟む場合は戻り側で)
+    // 送信へ進む。手動コピーの autoFillRequest (managerTaskId なし)
+    // は lib/fill.js の watcher 管轄で、ここでは一切触らない
+    // (2026-12-03 実害の再発防止)。
+    let yahooManagerFillInProgress = false;
+    async function startYahooManagerTask(req) {
       const flowAt = Date.now();
       try {
+        // フォームの描画を少し待つ (メッセージ到着直後は未描画の
+        // ことがある)。揃わなくても handleFill 側の判定に倒す。
+        await FF.waitFor(
+          () =>
+            document.readyState === "complete" &&
+            !!document.querySelector("input, textarea"),
+          30000,
+          500
+        ).catch(() => null);
         const data = await FC.load();
         const mt = data && data.managerTask;
         if (!data || !mt || mt.id !== req.managerTaskId) {
@@ -2225,7 +2223,30 @@
           message: String((e && e.message) || e),
         });
       }
-    })();
+    }
+    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
+      chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+        if (!msg || msg.type !== "FurimaManagerAutoFill") return false;
+        const req = msg.request || {};
+        if (!req.managerTaskId) {
+          sendResponse({ ok: false, error: "管理タスクの自動出品情報が不正です" });
+          return false;
+        }
+        if (yahooManagerFillInProgress) {
+          sendResponse({ ok: false, error: "このタブでは既に自動入力を実行中です" });
+          return false;
+        }
+        yahooManagerFillInProgress = true;
+        // 開始受理だけ即答する。結果は lastSubmitReport 経由で
+        // background が拾う (カテゴリ遷移でこのスクリプトが
+        // 終了してもチャネルを保持しない)。
+        startYahooManagerTask(req).finally(() => {
+          yahooManagerFillInProgress = false;
+        });
+        sendResponse({ ok: true });
+        return false;
+      });
+    }
     // 確認ページ/完了ページへ遷移してきた場合は送信フローを再開する。
     resumeYahooSubmitFlow();
     // カテゴリ選択ページから戻ってきたら、保留データと実際の選択を照合する。

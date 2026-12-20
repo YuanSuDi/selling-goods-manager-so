@@ -58,6 +58,10 @@ export const showManagerInfo = () => {
 export const saveExtDeployPaths = (paths) => {
   ipc.send('set_ext_deploy_paths', paths)
 }
+// LAN ノード接続スイッチ (v0.1.62)。保存後、管理器の再起動で反映。
+export const saveLanListen = (enabled) => {
+  ipc.send('set_lan_listen', !!enabled)
+}
 ipc.on('manager_info', (e, info) => {
   mgrInfo.value = info || {}
   mgrInfoFlag.value = true

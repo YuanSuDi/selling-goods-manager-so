@@ -290,6 +290,21 @@
       // 画像取り込みと自動入力が競合して不安定になるため。
       const win = window.open("", "_blank");
       (async () => {
+        // 管理タスク実行中は手動コピーを止める (v0.1.62)。単槽位の
+        // staging (copyData/copyImages/autoFillRequest) を上書き
+        // すると実行中タスクの入力が壊れる。ロックはコピー開始
+        // から入力完了まで保持され、タスク側も割り込めない。
+        let lock = null;
+        try {
+          lock = await chrome.runtime.sendMessage({ type: "FurimaPageWorkAcquire" });
+        } catch (e) {
+          lock = null;
+        }
+        if (!lock || !lock.ok) {
+          if (win && !win.closed) win.close();
+          showToast("管理タスクが実行中です。完了してからコピーしてください");
+          return;
+        }
         await setAutoFillRequest({ target, at: Date.now(), status: "pending" });
         showToast(
           "コピー中…完了したら " + (PLATFORM_NAMES[target] || target) + " の出品ページを開いて自動入力します"
@@ -298,6 +313,11 @@
           await runCopy();
         } catch (e) {
           await clearAutoFillRequest();
+          try {
+            await chrome.runtime.sendMessage({ type: "FurimaPageWorkRelease" });
+          } catch (err) {
+            /* noop */
+          }
           if (win && !win.closed) win.close();
           return;
         }
@@ -390,9 +410,26 @@
         "cursor:pointer",
         "box-shadow:0 4px 14px rgba(0,0,0,0.35)",
       ].join(";");
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         menu.style.display = "none";
-        runCopy().catch(() => {});
+        // 管理タスク実行中は手動コピーを止める (v0.1.62、pickTarget と同じ守衛)。
+        let lock = null;
+        try {
+          lock = await chrome.runtime.sendMessage({ type: "FurimaPageWorkAcquire" });
+        } catch (e) {
+          lock = null;
+        }
+        if (!lock || !lock.ok) {
+          showToast("管理タスクが実行中です。完了してからコピーしてください");
+          return;
+        }
+        runCopy().catch(async () => {
+          try {
+            await chrome.runtime.sendMessage({ type: "FurimaPageWorkRelease" });
+          } catch (err) {
+            /* noop */
+          }
+        });
       });
       wrap.appendChild(btn);
 

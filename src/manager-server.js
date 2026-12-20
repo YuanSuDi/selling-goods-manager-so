@@ -55,6 +55,11 @@ function createManagerServer(options) {
   const opts = options || {};
   const port = opts.port || 17342;
   const token = opts.token || "";
+  // 同時に実行できるノード数の上限 (v0.1.62)。1 台の PC で多数の
+  // プロファイルが一斉にページを開くと負荷で時序敏感な手順が崩れる
+  // ため、claim 側で同時実行ノード数を絞る。0 以下は無制限。
+  const maxConcurrentNodes =
+    opts.maxConcurrentNodes != null ? Number(opts.maxConcurrentNodes) : 4;
   const imageRoots = (opts.imageRoots || []).map((r) => path.resolve(r));
   const onTaskCreated = typeof opts.onTaskCreated === "function" ? opts.onTaskCreated : null;
   const onTaskResult = typeof opts.onTaskResult === "function" ? opts.onTaskResult : null;
@@ -291,6 +296,61 @@ function createManagerServer(options) {
     return { id: nodeId, name: info ? info.name || null : null };
   }
 
+  // 陳旧 running タスクの回收 (v0.1.62)。拡張の service worker と
+  // ブラウザが一緒に死ぬと running のまま結果が来ない。ノード忙碌
+  // ガードと組み合わさるとそのノードが永久に詰まるため、種別ごとの
+  // 実行上限を超えた running は失敗として回收する。pending へは
+  // 戻さない (relist は実際に提交済みの可能性があり、戻すと重複
+  // 上架になる。提交済みなら健康巡检の未認領一覧が拾って結び直す)。
+  // verify は claim で running にならないので対象外。
+  function staleThresholdMs(task) {
+    const MIN = 60 * 1000;
+    switch (task.type) {
+      case "relist":
+      case "listing":
+        return (task.platform === "yahoo" ? 15 : 10) * MIN;
+      case "price":
+      case "delist":
+      case "manual-delist":
+      case "resume":
+        return 10 * MIN;
+      case "healthscan":
+        return 15 * MIN;
+      case "codescan": {
+        const n = Array.isArray(task.items) ? task.items.length : 0;
+        return Math.min(3 * MIN + 40 * 1000 * n, 40 * MIN);
+      }
+      default:
+        return 15 * MIN;
+    }
+  }
+  function reapStaleRunning() {
+    const now = Date.now();
+    for (const task of tasks.values()) {
+      if (task.status !== "running") continue;
+      const basis = Date.parse(task.claimedAt || task.createdAt || "");
+      const stale = !Number.isFinite(basis) || now - basis > staleThresholdMs(task);
+      if (!stale) continue;
+      const executedBy = task.claimedBy || null;
+      task.status = "failed";
+      task.claimedBy = null;
+      task.claimedAt = null;
+      task.result = {
+        ok: false,
+        listingUrl: null,
+        message:
+          "実行がタイムアウトしました（陳旧タスクを回收）。ブラウザ側で実際に完了していた場合は、健康巡检の未認領一覧から結び直してください。",
+        at: new Date().toISOString(),
+        executedBy,
+      };
+      if (onTaskResult) {
+        try {
+          onTaskResult(task);
+        } catch (e) { /* 回收自体は止めない */ }
+      }
+    }
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, "http://127.0.0.1");
@@ -312,6 +372,9 @@ function createManagerServer(options) {
       }
 
       if (req.method === "GET" && pathname === "/api/tasks") {
+        // 拡張の毎分ポーリングが回收の駆動になる (claim が来ない
+        // 状況でも陳旧 running が残り続けない)。
+        reapStaleRunning();
         const status = url.searchParams.get("status");
         let list = Array.from(tasks.values()).filter(
           (t) => !status || t.status === status
@@ -334,20 +397,45 @@ function createManagerServer(options) {
 
       const claimMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/claim$/);
       if (req.method === "POST" && claimMatch) {
+        reapStaleRunning();
         const task = tasks.get(decodeURIComponent(claimMatch[1]));
         if (!task) return sendJson(res, 404, { ok: false, error: "task not found" });
         if (task.status !== "pending") {
-          return sendJson(res, 409, { ok: false, error: "task already " + task.status });
+          return sendJson(res, 409, { ok: false, error: "task already " + task.status, code: "task-not-pending" });
         }
         if (!taskVisibleTo(task, reqNodeId)) {
           return sendJson(res, 403, { ok: false, error: "task is assigned to another node" });
         }
         if (task.type === "verify") {
           // 所有権確認は複数ノードが試すものなので、claim でロックしない。
+          // ノード忙碌・同時実行上限のガードも掛けない (試探は設計)。
           return sendJson(res, 200, { ok: true, task });
+        }
+        // ノード忙碌ガード (v0.1.62): 同一ノードが同時に 2 件を
+        // 実行すると単槽の共有状態 (copyData 等) が競合する。拡張側
+        // の直列化は service worker のメモリ上のフラグだけに頼って
+        // いたため、ここで永続的に直列化する。409 は拡張側で静かに
+        // 次回へ回す (タスクは pending のまま)。
+        const runningNodes = new Set();
+        let nodeBusy = false;
+        for (const t of tasks.values()) {
+          if (t.status !== "running") continue;
+          runningNodes.add(t.claimedBy || null);
+          if ((t.claimedBy || null) === (reqNodeId || null)) nodeBusy = true;
+        }
+        if (nodeBusy) {
+          return sendJson(res, 409, { ok: false, error: "node already has a running task", code: "node-busy" });
+        }
+        if (
+          maxConcurrentNodes > 0 &&
+          runningNodes.size >= maxConcurrentNodes &&
+          !runningNodes.has(reqNodeId || null)
+        ) {
+          return sendJson(res, 409, { ok: false, error: "concurrency limit reached", code: "concurrency-limit" });
         }
         task.status = "running";
         task.claimedBy = reqNodeId;
+        task.claimedAt = new Date().toISOString();
         return sendJson(res, 200, { ok: true, task });
       }
 
@@ -383,6 +471,7 @@ function createManagerServer(options) {
         if (ownNodeNotOwner && task.notOwnerReleases >= 3) {
           task.status = "failed";
           task.claimedBy = null;
+          task.claimedAt = null;
           task.result = {
             ok: false,
             listingUrl: null,
@@ -396,6 +485,7 @@ function createManagerServer(options) {
         }
         task.status = "pending";
         task.claimedBy = null;
+        task.claimedAt = null;
         if (onTaskReleased) onTaskReleased(task);
         return sendJson(res, 200, { ok: true, task });
       }
@@ -454,10 +544,33 @@ function createManagerServer(options) {
           if (onTaskReleased) onTaskReleased(task);
           return sendJson(res, 200, { ok: true, task, notOwner: true });
         }
+        // 結果ガード (v0.1.62): 実行中タスクの担当ノードからの結果
+        // だけを受け付ける。陳旧回收後に遅れて届いた結果や、別
+        // ノードの結果で確定済みタスクを上書きしない。verify は
+        // claim で running にならないため、pending の間だけ受ける
+        // (完了は /api/claims 側でも確定する)。
+        if (task.type === "verify") {
+          if (task.status !== "pending") {
+            return sendJson(res, 409, { ok: false, error: "verify task already " + task.status, code: "result-guard" });
+          }
+        } else if (
+          task.status !== "running" ||
+          (task.claimedBy || null) !== (reqNodeId || null)
+        ) {
+          return sendJson(res, 409, { ok: false, error: "result rejected: task is not running for this node", code: "result-guard" });
+        }
         task.result = {
           ok: !!body.ok,
           listingUrl: body.listingUrl || null,
           message: body.message || null,
+          // 検証済み実価格 (v0.1.62)。拡張が商品ページ/編集ページで
+          // 確認した値だけが載る。記録価格の書き戻しに使う。
+          actualPrice:
+            body.actualPrice != null &&
+            Number.isFinite(Number(body.actualPrice)) &&
+            Number(body.actualPrice) > 0
+              ? Math.round(Number(body.actualPrice))
+              : null,
           // 下架タスク専用: Yahoo で入札があり自動取消しを中止した印。
           hasBids: !!body.hasBids,
           // 下架タスク専用: Mercari は削除ではなく一時停止になった印
@@ -541,10 +654,20 @@ function createManagerServer(options) {
     tasks,
     addTask,
     restore,
-    listen() {
+    listen(host) {
+      const bindHost = host || "127.0.0.1";
+      const isLoopback =
+        bindHost === "127.0.0.1" || bindHost === "::1" || bindHost === "localhost";
+      // LAN 公開時は token 必須 (v0.1.62)。token が空だと全リクエスト
+      // の認証が素通りになるため、ループバック以外への bind を拒否する。
+      if (!isLoopback && !token) {
+        return Promise.reject(
+          new Error("LAN listen requires a non-empty token")
+        );
+      }
       return new Promise((resolve, reject) => {
         server.once("error", reject);
-        server.listen(port, "127.0.0.1", () => resolve({ port }));
+        server.listen(port, bindHost, () => resolve({ port, host: bindHost }));
       });
     },
     close() {

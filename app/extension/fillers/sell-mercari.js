@@ -30,7 +30,17 @@
   function trimDescription(text) {
     const base = text == null ? "" : String(text);
     if (base.length <= DESC_MAX) return { text: base, trimmed: false };
-    return { text: base.slice(0, DESC_MAX).replace(/\s+$/g, ""), trimmed: true };
+    // 末尾の商品番号/管理番号行は切り落とさない（扫描编号の手がかり。
+    // 2026-12-19 監査: 単純截断だと末尾の番号行が消える）。So 版へ
+    // 2026-12-20 同步。So の説明は短く通常触发しないが、触发しても
+    // 番号行を残すだけの安全侧変更。
+    const m = base.match(/\n*\s*(?:商品番号|管理番号)\s*[:：]\s*[^\n]*\s*$/);
+    const marker = m ? m[0].trim() : "";
+    const body = m ? base.slice(0, base.length - m[0].length).replace(/\s+$/g, "") : base;
+    const suffix = marker ? "\n\n" + marker : "";
+    const room = DESC_MAX - suffix.length;
+    if (room <= 0) return { text: base.slice(0, DESC_MAX).replace(/\s+$/g, ""), trimmed: true };
+    return { text: body.slice(0, room).replace(/\s+$/g, "") + suffix, trimmed: true };
   }
 
   // 誤クリック防止（v0.7.3）: ファイル入力を含む要素や「画像を選択」系の
