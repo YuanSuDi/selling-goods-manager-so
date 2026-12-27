@@ -1,6 +1,6 @@
 'use strict'
 
-import { app, protocol, BrowserWindow, ipcMain,shell ,dialog,desktopCapturer, net, Menu, clipboard  } from 'electron'
+import { app, protocol, BrowserWindow, ipcMain,shell ,dialog,desktopCapturer, net, Menu, clipboard, Tray, nativeImage  } from 'electron'
 import  fs   from 'fs'
 import { exec  } from 'child_process'
 import { pathToFileURL } from 'url'
@@ -1022,6 +1022,55 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'imgp', privileges: { secure: true, standard: true } }
 ])
 let window
+
+// システムトレイ常駐 (So 要望 2026-12-28): X ボタンでは終了せず
+// トレイへ隠す (QQ 方式)。誤って閉じて巡検・自動下架が止まる事故
+// 防止。真の終了はトレイメニューの「退出」か、更新インストール時
+// の quitAndInstall 経由のみ。before-quit で isQuitting を立て、
+// close 割り込みを素通しさせる。
+let tray = null
+let isQuitting = false
+app.on('before-quit', () => {
+  isQuitting = true
+})
+
+function showMainWindow() {
+  if (!window || window.isDestroyed()) {
+    createWindow()
+    return
+  }
+  if (window.isMinimized()) window.restore()
+  if (!window.isVisible()) window.show()
+  window.focus()
+}
+
+function createTray() {
+  if (tray) return
+  try {
+    const icon = nativeImage.createFromPath(path.join(__static, 'app.ico'))
+    tray = new Tray(icon)
+    tray.setToolTip('商品管理程序')
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开主窗口', click: () => showMainWindow() },
+      { type: 'separator' },
+      {
+        label: '退出',
+        click: () => {
+          isQuitting = true
+          app.quit()
+        },
+      },
+    ]))
+    tray.on('click', () => showMainWindow())
+    tray.on('double-click', () => showMainWindow())
+  } catch (error) {
+    // トレイが作れない環境では X で通常終了に戻す (close 割り込みは
+    // tray がある時だけ有効)。閉じられないアプリにしない。
+    console.error('[tray] failed to create tray icon', error)
+    tray = null
+  }
+}
+
 async function createWindow() {
 
   // Create the browser window.
@@ -1042,6 +1091,15 @@ async function createWindow() {
   window.on('page-title-updated', (event) => {
     event.preventDefault()
     window.setTitle(windowTitle)
+  })
+
+  // X ボタンはトレイへ隠すだけ (巡検・任務は裏で継続)。真の終了
+  // (トレイメニュー / 更新インストール) は isQuitting で素通し。
+  window.on('close', (event) => {
+    if (!isQuitting && tray) {
+      event.preventDefault()
+      window.hide()
+    }
   })
 
   // 右クリックメニュー。Electron はブラウザと違い標準でコンテキスト
@@ -1759,6 +1817,7 @@ app.whenReady().then(async () => {
 
   startManagerServer()
   await createWindow()
+  createTray()
   // So 分支: 自動更新は So 専用リポジトリ (selling-goods-manager-so) を
   // 見る (package.json の publish で指定)。主线とは混ざらない。
   setupAutoUpdater()

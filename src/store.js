@@ -229,7 +229,7 @@ export const codeResults = computed(
 )
 export const startCodeScan = (items) => ipc.send('so_codescan_start', items)
 ipc.on('codescan_result', (e, result) =>
-  handleMetaResult(result, '已开始扫描编号。浏览器会逐个打开商品页读说明, 结果自动回填 (50 件约几分钟)。')
+  handleMetaResult(result, '已开始扫描编号。浏览器会逐个打开商品页读说明, 结果自动回填; 条数多时按 50 条一批排队扫。')
 )
 
 // ---- So 分支: 腾讯文档 (so-doc) ----

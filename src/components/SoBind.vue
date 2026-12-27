@@ -141,12 +141,12 @@
   const openIssue = (issue) => urlClick(issueUrl(issue));
 
   // 扫描编号: 勾选的出品让浏览器逐个打开商品页, 从说明末尾的
-  // 「商品番号:XXX」提取编号。一次最多 50 条。
+  // 「商品番号:XXX」提取编号。后台按 50 条一个任务拆批排队,
+  // 全选几百条也可以一次提交 (So 要望 2026-12-28)。
   const scanSelected = () => {
     const targets = filteredUnclaimed.value.filter((i) => selected.value.has(i.key));
     if (!targets.length) return showError('先勾选要扫描编号的出品');
-    if (targets.length > 50) showError('一次最多 50 条, 先扫选中的前 50 条');
-    startCodeScan(targets.slice(0, 50).map((i) => ({
+    startCodeScan(targets.map((i) => ({
       platform: i.platform,
       nodeId: i.nodeId || '',
       listingId: i.listingId,
@@ -217,6 +217,19 @@
   const togglePageAll = (checked) => {
     const s = new Set(selected.value);
     for (const i of pagedUnclaimed.value) {
+      if (checked) s.add(i.key); else s.delete(i.key);
+    }
+    selected.value = s;
+  };
+  // 全选当前筛选下的全部 (不只本页 10 条)。主要给扫描编号用:
+  // 一次勾几百条, 后台拆批排队扫。
+  const allFilteredSelected = computed(() =>
+    filteredUnclaimed.value.length > 0 &&
+    filteredUnclaimed.value.every((i) => selected.value.has(i.key))
+  );
+  const toggleAllFiltered = (checked) => {
+    const s = new Set(selected.value);
+    for (const i of filteredUnclaimed.value) {
       if (checked) s.add(i.key); else s.delete(i.key);
     }
     selected.value = s;
@@ -303,15 +316,16 @@
         <a-select-option v-for="n in nodes" :key="n._id" :value="n._id">{{ nodeLabel(n._id) }}</a-select-option>
       </a-select>
       <a-checkbox :checked="pageAllSelected" @change="(e) => togglePageAll(e.target.checked)">全选本页</a-checkbox>
+      <a-checkbox :checked="allFilteredSelected" @change="(e) => toggleAllFiltered(e.target.checked)">全选全部 ({{ filteredUnclaimed.length }})</a-checkbox>
       <a-tooltip title="把勾选的出品按各自那行填的编号/状况一次性绑定成记录; 没填编号或状况的会跳过并计数。">
         <a-button type="primary" size="small" :disabled="!selected.size" @click="bindSelected">
           一键绑定选中 ({{ selected.size }})
         </a-button>
       </a-tooltip>
-      <a-tooltip title="打开勾选出品的商品页, 从说明末尾的「商品番号:/管理番号:」提取编号, 并读取商品状态和价格, 自动填到各行里 (手填过的不覆盖)。一次最多 50 条。">
+      <a-tooltip title="打开勾选出品的商品页, 从说明末尾的「商品番号:/管理番号:」提取编号, 并读取商品状态和价格, 自动填到各行里 (手填过的不覆盖)。勾多少扫多少, 后台按 50 条一批排队。">
         <a-button size="small" :disabled="!selected.size" @click="scanSelected">扫描编号</a-button>
       </a-tooltip>
-      <span class="hint">每条用它自己那行填的编号/状况绑定; 编号或状况没填的会跳过。扫描编号从商品说明末尾的「商品番号:/管理番号:」提取, 一次最多 50 条。</span>
+      <span class="hint">每条用它自己那行填的编号/状况绑定; 编号或状况没填的会跳过。扫描编号从商品说明末尾的「商品番号:/管理番号:」提取, 全选后一次提交, 后台拆批排队扫。</span>
     </div>
     <a-empty v-if="!unclaimed.length" description="没有未绑定的出品。先点上面的扫描。" />
     <a-empty v-else-if="!filteredUnclaimed.length" description="这个节点没有未绑定的出品。" />
