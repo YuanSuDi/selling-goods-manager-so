@@ -3538,7 +3538,7 @@ async function executeHealthScanTask(cfg, task) {
         scan.entries.length +
         " 件" +
         (scan.complete ? "" : "（不完全なスキャン）") +
-        (scan.diag
+        (!scan.complete && scan.diag
           ? " diag: " +
             scan.diag.title +
             " / anchors=" +
