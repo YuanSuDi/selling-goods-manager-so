@@ -2019,9 +2019,12 @@ async function pollManagerTasks(why) {
   } finally {
     managerRunning = false;
     releasePageWork("manager");
+    // 自動更新の判定はロック解放後に行う (実行中は読み直さない)。
+    // finally 内で呼ぶこと: タスクなし・接続失敗・claim 失敗の早期
+    // return でも必ず通る。関数末尾に置くと空き輪詢では到達せず、
+    // 拡張が永遠に自更新しなかった (2027-01-02)。
+    if (extVersion) await maybeAutoUpdateExtension(extVersion);
   }
-  // 自動更新の判定はロック解放後に行う (実行中は読み直さない)。
-  if (extVersion) await maybeAutoUpdateExtension(extVersion);
 }
 
 function makeManagerTaskPostResult(cfg, task) {
