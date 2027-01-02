@@ -7,8 +7,12 @@
     docStockOf, saveListingFlags, setListingState, deleteListingById,
     relistListing, delistListingNow, relistListingNow, soState, fmtLocal,
     soUpdateRecord, showError, soPriceChange, soMultiList, soCopyListing,
-    deleteListingsByIds,
+    deleteListingsByIds, soAckZero,
   } from '../store';
+
+  // 首页售罄提示: 库存变 0 要立即处理 (乐天等未连接平台手动下架),
+  // 直接摆在记录页最上面, 不用去待处理页翻。数据与待处理页同一份。
+  const zeroStock = computed(() => (soState.value && soState.value.zeroStock) || []);
 
   const keyword = ref('');
 
@@ -128,11 +132,21 @@
   const selectedRowKeys = ref([]);
   const rowSelection = computed(() => ({
     selectedRowKeys: selectedRowKeys.value,
+    // 每组一张表共用一份选择; preserve 保证跨组/跨页勾选不互相覆盖,
+    // 全选全部选中的离页记录也不会被某张表的 onChange 冲掉。
+    preserveSelectedRowKeys: true,
     onChange: (keys) => { selectedRowKeys.value = keys; },
   }));
-  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, nodeFilter, platformFilter, groupPage], () => {
+  // 筛选变化时清空选择 (免得删掉看不见的); 翻页不清, 全选全部跨页有效。
+  watch([keyword, selectedPrefix, stateFilter, restockFilter, delistFilter, nodeFilter, platformFilter], () => {
     selectedRowKeys.value = [];
   });
+  // 全选全部: 当前筛选下的全部记录 (跨页), 不只是当前页 (2027-01-02 So 要望)。
+  const filteredRecordIds = computed(() =>
+    displayGroups.value.flatMap((g) => g.records.map((r) => r._id)));
+  const selectAllFiltered = () => {
+    selectedRowKeys.value = filteredRecordIds.value.slice();
+  };
   const confirmBulkDelete = () => {
     if (!selectedRowKeys.value.length) return;
     deleteListingsByIds(selectedRowKeys.value.slice());
@@ -314,6 +328,23 @@
 
 <template>
   <div>
+    <a-alert
+      v-if="zeroStock.length"
+      type="error"
+      show-icon
+      style="margin-bottom: 10px"
+      :message="'库存售罄 ' + zeroStock.length + ' 件, 请立即处理 (乐天等未连接平台需手动下架)'"
+    >
+      <template #description>
+        <div v-for="z in zeroStock" :key="z.key" class="zero-row">
+          <a-tag color="red">售罄</a-tag>
+          <span class="zero-code">{{ z.code }}</span>
+          <span>{{ conditionName(z.condId) }}</span>
+          <span class="zero-time">{{ fmtLocal(z.at, true) }}</span>
+          <a-button size="small" @click="soAckZero(z.code, z.condId)">知道了</a-button>
+        </div>
+      </template>
+    </a-alert>
     <div class="toolbar">
       <a-input v-model:value="keyword" placeholder="按编号搜索" allow-clear style="width: 240px" />
       <span class="hint">库存来自腾讯文档 (巡检或卖出扣减时更新), 本程序不保存库存。</span>
@@ -386,9 +417,11 @@
     <a-empty v-if="!listings.length" description="还没有出品记录。先到「待绑定」扫描并绑定在售出品。" />
     <a-empty v-else-if="!displayGroups.length" description="没有符合筛选的记录。" />
 
-    <div v-if="selectedRowKeys.length" class="bulk-bar">
-      <span>已选 {{ selectedRowKeys.length }} 条记录</span>
+    <div v-if="displayGroups.length" class="bulk-bar">
+      <a-button size="small" @click="selectAllFiltered">全选全部 ({{ filteredRecordIds.length }})</a-button>
+      <span v-if="selectedRowKeys.length">已选 {{ selectedRowKeys.length }} 条记录</span>
       <a-popconfirm
+        v-if="selectedRowKeys.length"
         :title="`删除选中的 ${selectedRowKeys.length} 条出品记录? (只删记录, 不动平台上的出品, 也不动文档; 在售的删掉后会变成未绑定, 下次扫描会再出现)`"
         ok-text="删除"
         cancel-text="取消"
@@ -396,7 +429,7 @@
       >
         <a-button size="small" danger>删除选中</a-button>
       </a-popconfirm>
-      <a-button size="small" type="text" @click="selectedRowKeys = []">取消选择</a-button>
+      <a-button v-if="selectedRowKeys.length" size="small" type="text" @click="selectedRowKeys = []">取消选择</a-button>
     </div>
 
     <div v-for="g in pagedGroups" :key="g.key" class="group">
@@ -711,6 +744,18 @@
 </template>
 
 <style lang="less" scoped>
+.zero-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+}
+.zero-code {
+  font-weight: 600;
+}
+.zero-time {
+  color: #888;
+}
 .toolbar {
   display: flex;
   align-items: center;

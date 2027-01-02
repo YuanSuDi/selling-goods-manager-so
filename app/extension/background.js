@@ -3261,17 +3261,26 @@ async function scanSellingListEntriesEx(tabId) {
 }
 
 // Mercari の出品中一覧（マイページ）をスクロールしながら全件集める。
-// 一覧は無限スクロール前提で、件数が 2 ラウンド連続で増えなければ
-// 最後まで来たとみなす。0 件のときは「本当に 0 件」か「ページを
-// 読めていない」か区別できないため complete=false に倒す
-// （誤って全レコードを死扱いしないための安全弁）。
+// 初回表示は 50 件で、「もっと見る」ボタンで追加読み込みする
+// (2026-12-06 実ページで確認)。総数表示「○○件」と突合して完全性を
+// 判定する。0 件のときは「本当に 0 件」か「ページを読めていない」か
+// 区別できないため complete=false に倒す（誤って全レコードを死扱い
+// しないための安全弁）。
+// 2027-01-02 So 報告: 586 件のアカウントで 0 件（anchors=83）。
+// ページ殻だけ読めて商品リスト未描画のまま諦めていたため、商品
+// リンクか総数が出るまで待つ・ボタン候補を diag に残す・クリック後に
+// 件数が増えたか検証する、の 3 点を強化した。
 async function scanMercariLiveListings(tabId) {
   const byId = new Map();
   let stableRounds = 0;
   let complete = false;
   let pageTotal = null;
   let diag = null;
-  for (let round = 0; round < 40; round++) {
+  let clicks = 0;
+  let noGrowthClicks = 0;
+  let sizeAtLastClick = -1;
+  let waitRounds = 0;
+  for (let round = 0; round < 80; round++) {
     const results = await chrome.scripting
       .executeScript({
         target: { tabId },
@@ -3285,7 +3294,7 @@ async function scanMercariLiveListings(tabId) {
             } catch (e) {
               continue;
             }
-            const m = u.pathname.match(/^\/item\/(m[A-Za-z0-9]+)$/);
+            const m = u.pathname.match(/^\/(?:item|items)\/(m[A-Za-z0-9]+)$/);
             if (!m) continue;
             const img = a.querySelector("img");
             const title = String(
@@ -3296,12 +3305,30 @@ async function scanMercariLiveListings(tabId) {
             out.push({ id: m[1], title });
           }
           // ページ上部に出る「○○件」がこの一覧の総数（実ページで確認済み）。
-          // 完全性の判定はスクロール回数ではなく、この総数との突合を主に使う。
           let total = null;
           const tm = ((document.body && document.body.innerText) || "").match(
             /(\d+)\s*件/
           );
           if (tm) total = parseInt(tm[1], 10);
+          // 診断用: 見えているボタン文言の候補（もっと見る系が
+          // 見つからないとき、実際に何と書いてあるか後から分かる）。
+          const buttons = [];
+          for (const el of document.querySelectorAll(
+            "button, a, [role='button']"
+          )) {
+            const st = getComputedStyle(el);
+            if (
+              st.display === "none" ||
+              st.visibility === "hidden" ||
+              !el.getClientRects().length
+            )
+              continue;
+            const t = String(el.innerText || "")
+              .replace(/\s+/g, " ")
+              .trim();
+            if (t && t.length <= 20 && !buttons.includes(t)) buttons.push(t);
+            if (buttons.length >= 12) break;
+          }
           window.scrollTo(0, document.body.scrollHeight);
           return {
             items: out,
@@ -3309,13 +3336,19 @@ async function scanMercariLiveListings(tabId) {
             href: location.href,
             title: document.title,
             anchors: anchors.length,
+            buttons,
           };
         },
       })
       .catch(() => null);
     const data = results && results[0] && results[0].result;
     if (!data) return null;
-    diag = { href: data.href, title: data.title, anchors: data.anchors };
+    diag = {
+      href: data.href,
+      title: data.title,
+      anchors: data.anchors,
+      buttons: data.buttons || [],
+    };
     if (typeof data.total === "number" && data.total > 0) {
       pageTotal = data.total;
     }
@@ -3330,10 +3363,29 @@ async function scanMercariLiveListings(tabId) {
       complete = true;
       break;
     }
+    // 商品リスト未描画（0 件かつ総数も読めない）間は諦めずに待つ。
+    // 最大 ~20 秒。総数 0 件表示のアカウントは total が読めないため
+    // この待ちを経て不完全のまま終わる（従来通り安全側）。
+    if (byId.size === 0 && pageTotal == null && waitRounds < 20) {
+      waitRounds += 1;
+      await remoteSleep(1000);
+      continue;
+    }
+    // クリック後に件数が増えたか検証する。増えなければボタンが
+    // 効いていないので、3 回まで再試行して打ち切る。
+    if (sizeAtLastClick >= 0) {
+      if (byId.size > sizeAtLastClick) {
+        noGrowthClicks = 0;
+      } else {
+        noGrowthClicks += 1;
+        if (noGrowthClicks >= 3) break;
+      }
+      sizeAtLastClick = -1;
+    }
     // 「もっと見る」ボタン: スクロールでは次が自動で読まれず初回表示の
-    // 50 件で止まる (2026-12-06 実ページで確認: 総数 51 件に対し表示
-    // 50 件、押すと残りがその場で追加され、無くなればボタンが消える)。
-    // 総数に届いていない間はボタンを押してから次ラウンドで読み直す。
+    // 50 件で止まる。総数に届いていない間はボタンを押してから
+    // 次ラウンドで読み直す。文言は前方一致で広めに拾うが、並び替えの
+    // 「もっと見る順」等のチップは除外する。
     if (pageTotal == null || byId.size < pageTotal) {
       const clicked = await chrome.scripting
         .executeScript({
@@ -3350,10 +3402,11 @@ async function scanMercariLiveListings(tabId) {
                 !el.getClientRects().length
               )
                 return false;
-              return (
-                String(el.innerText || "").replace(/\s+/g, " ").trim() ===
-                "もっと見る"
-              );
+              const t = String(el.innerText || "")
+                .replace(/\s+/g, " ")
+                .trim();
+              if (!t || t.includes("順")) return false;
+              return /^(もっと見る|さらに表示|もっと表示|次を表示)/.test(t);
             });
             if (!hit || hit.disabled) return false;
             hit.scrollIntoView({ block: "center" });
@@ -3364,6 +3417,8 @@ async function scanMercariLiveListings(tabId) {
         .then((r) => !!(r[0] && r[0].result))
         .catch(() => false);
       if (clicked) {
+        clicks += 1;
+        sizeAtLastClick = byId.size;
         stableRounds = 0;
         await remoteSleep(1600);
         continue;
@@ -3380,6 +3435,11 @@ async function scanMercariLiveListings(tabId) {
       stableRounds = 0;
     }
     await remoteSleep(1100);
+  }
+  if (diag) {
+    diag.pageTotal = pageTotal;
+    diag.clicks = clicks;
+    diag.collected = byId.size;
   }
   return { entries: Array.from(byId.values()), complete, pageTotal, diag };
 }
@@ -3449,11 +3509,18 @@ async function executeHealthScanTask(cfg, task) {
         scan.entries.length +
         " 件" +
         (scan.complete ? "" : "（不完全なスキャン）") +
-        (scan.entries.length === 0 && scan.diag
+        (!scan.complete && scan.diag
           ? " diag: " +
             scan.diag.title +
             " / anchors=" +
             scan.diag.anchors +
+            (scan.diag.pageTotal != null
+              ? " / total=" + scan.diag.pageTotal
+              : "") +
+            (scan.diag.clicks != null ? " / clicks=" + scan.diag.clicks : "") +
+            (scan.diag.buttons && scan.diag.buttons.length
+              ? " / buttons=[" + scan.diag.buttons.join(", ") + "]"
+              : "") +
             " / " +
             scan.diag.href
           : ""),
