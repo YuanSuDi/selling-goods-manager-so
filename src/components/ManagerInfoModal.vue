@@ -48,7 +48,7 @@
     <a-descriptions bordered size="small" :column="1">
       <a-descriptions-item label="ポート">{{ mgrInfo.port }}</a-descriptions-item>
       <a-descriptions-item label="トークン"><span class="token">{{ mgrInfo.token }}</span></a-descriptions-item>
-      <a-descriptions-item label="状態">{{ mgrInfo.running ? '起動中' : '未起動' }}</a-descriptions-item>
+      <a-descriptions-item label="状態">{{ mgrInfo.running ? '起動中' : '未起動' }}<span v-if="mgrInfo.listenError" style="color:#cf1322">（{{ mgrInfo.listenError }}）</span></a-descriptions-item>
     </a-descriptions>
     <p class="mgr-note">拡張機能（フリマコピー）のポップアップ「出品管理プログラム連携」に、同じトークンを入力して有効にしてください。</p>
 

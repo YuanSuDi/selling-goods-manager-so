@@ -37,7 +37,7 @@ const { registerHealthIpc, applyHealthScanResult, applyCodeScanResult } = requir
 const { createSoDoc, registerSoIpc } = require('./main/so-doc')
 const { createSoDelist } = require('./main/so-delist')
 const { registerTaskIpc } = require('./main/ipc-tasks')
-const { syncExtensionBundle } = require('./main/extension-sync')
+const { syncExtensionBundle, readVersion } = require('./main/extension-sync')
 
 
 const isDevelopment = process.env.NODE_ENV !== 'production'
@@ -998,7 +998,12 @@ function startManagerServer() {
         .catch(() => {})
     },
     getNodeInfo: (nodeId) => nodeInfoCache.get(nodeId) || null,
-    getExtVersion: () => deployedExtVersion,
+    // 配置版は起動時のメモリ値でなく正規フォルダの manifest を現読する。
+    // 自動更新後に旧プロセスがポートを握ったままだと、メモリ値が旧版の
+    // まま拡張へ「新版なし」と答え続け、自更新が永遠に走らなかった
+    // (2027-01-02: 配置 0.12.121 なのに輪詢は 0.12.120)。
+    getExtVersion: () =>
+      readVersion(path.join(userDataDir, 'extension')) || deployedExtVersion,
     onOwnershipClaim: async (claim) => {
       const r = await handleOwnershipClaim(claim)
       if (r && r.assigned) sendInventoryMeta()
@@ -1014,7 +1019,15 @@ function startManagerServer() {
     tasksDb.find({}, (err, docs) => {
       if (!err && docs) docs.forEach((t) => managerServer.restore(t))
     })
-  }).catch((e) => console.error('[manager] listen failed', e))
+  }).catch((e) => {
+    // ポートを旧プロセスが握っている等で listen できない場合、旧プロセス
+    // が輪詢に答え続ける。黙って未起動扱いにせず理由を画面へ出す。
+    managerInfo.running = false
+    managerInfo.listenError =
+      'ポート ' + managerInfo.port + ' を開けませんでした（旧プロセスが残っている可能性）: ' +
+      String((e && e.message) || e)
+    console.error('[manager] listen failed', e)
+  })
 }
 // Scheme must be registered before the app is ready
 protocol.registerSchemesAsPrivileged([
