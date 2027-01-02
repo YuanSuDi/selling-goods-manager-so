@@ -3175,7 +3175,9 @@ async function scanSellingListEntriesEx(tabId) {
   await remoteSleep(1200);
   const byId = new Map();
   let complete = false;
-  for (let page = 0; page < 10; page++) {
+  // 上限 40 ページ (50 件/ページで 2000 件)。旧上限 10 ページでは
+  // 500 件超のアカウントが不完全スキャンになった (2027-01-02 So 報告)。
+  for (let page = 0; page < 40; page++) {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
       func: () => {
@@ -3250,7 +3252,7 @@ async function scanSellingListEntriesEx(tabId) {
       complete = true;
       break;
     }
-    if (page === 9) break; // 上限到達・次ページあり = 不完全
+    if (page === 39) break; // 上限到達・次ページあり = 不完全
     await chrome.tabs.update(tabId, { url: r.nextUrl, active: true });
     if (!(await waitForTabComplete(tabId, 45000))) break;
     await remoteSleep(800);
