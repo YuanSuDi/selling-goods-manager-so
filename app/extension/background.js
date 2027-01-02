@@ -3304,12 +3304,27 @@ async function scanMercariLiveListings(tabId) {
               .trim();
             out.push({ id: m[1], title });
           }
-          // ページ上部に出る「○○件」がこの一覧の総数（実ページで確認済み）。
+          // 総数は data-testid="total-item-count" の「○○件」
+          // （2027-01-02 So の実ページで確認）。本文の最初の「○○件」
+          // 一致だと、総数より前に出る別の件数を拾って 50 件で
+          // 「完全」と誤判定した実績がある（591 件が 50 件で終了）。
+          // testid が無い場合は本文上部（先頭 3000 文字）の
+          // 「○○件」の最大値を総数とみなす。
           let total = null;
-          const tm = ((document.body && document.body.innerText) || "").match(
-            /(\d+)\s*件/
+          const tc = document.querySelector(
+            "[data-testid='total-item-count']"
           );
-          if (tm) total = parseInt(tm[1], 10);
+          const tcm =
+            tc && String(tc.innerText || "").match(/(\d[\d,]*)\s*件/);
+          if (tcm) total = parseInt(tcm[1].replace(/,/g, ""), 10);
+          if (total == null) {
+            const head = ((document.body && document.body.innerText) || "")
+              .slice(0, 3000);
+            for (const m of head.matchAll(/(\d[\d,]*)\s*件/g)) {
+              const v = parseInt(m[1].replace(/,/g, ""), 10);
+              if (total == null || v > total) total = v;
+            }
+          }
           // 診断用: 見えているボタン文言の候補（もっと見る系が
           // 見つからないとき、実際に何と書いてあるか後から分かる）。
           const buttons = [];
@@ -3391,6 +3406,17 @@ async function scanMercariLiveListings(tabId) {
         .executeScript({
           target: { tabId },
           func: () => {
+            // 実ページ確認済み（2027-01-02）: もっと見るボタンは
+            // data-location="listed_item_list:listings"。属性で引ければ
+            // それを優先し、文言一致はフォールバック。
+            const byLoc = document.querySelector(
+              "button[data-location='listed_item_list:listings']"
+            );
+            if (byLoc && !byLoc.disabled && byLoc.getClientRects().length) {
+              byLoc.scrollIntoView({ block: "center" });
+              byLoc.click();
+              return true;
+            }
             const btns = Array.from(
               document.querySelectorAll("button, a, [role='button']")
             );
@@ -3427,8 +3453,11 @@ async function scanMercariLiveListings(tabId) {
     if (byId.size === before) {
       stableRounds += 1;
       if (stableRounds >= 2) {
-        // 総数が読めたのに届いていない場合は不完全のままにする
-        complete = byId.size > 0 && pageTotal == null;
+        // 総数が読めたのに届いていない場合は不完全のままにする。
+        // 総数が読めなくても初回表示の 50 件以上で止まっている場合は
+        // 続きがある可能性を否定できないため不完全側に倒す
+        // （2027-01-02: 591 件が 50 件・完全扱いで終わった）。
+        complete = byId.size > 0 && byId.size < 50 && pageTotal == null;
         break;
       }
     } else {
@@ -3509,7 +3538,7 @@ async function executeHealthScanTask(cfg, task) {
         scan.entries.length +
         " 件" +
         (scan.complete ? "" : "（不完全なスキャン）") +
-        (!scan.complete && scan.diag
+        (scan.diag
           ? " diag: " +
             scan.diag.title +
             " / anchors=" +
